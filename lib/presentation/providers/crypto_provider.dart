@@ -10,7 +10,7 @@ part 'crypto_provider.g.dart';
 
 /// 加密服务 Provider
 ///
-/// 提供全局单例的加密服务实例，优先使用原生平台 API。
+/// 自动释放的服务提供器，创建时探测原生通道。
 /// 使用 [FallbackCryptoService] 实现，原生 API 不可用时自动回退到纯 Dart 实现。
 ///
 /// 使用方式：
@@ -22,13 +22,13 @@ part 'crypto_provider.g.dart';
 ICryptoService cryptoService(CryptoServiceRef ref) {
   final integrityService = ref.watch(integrityServiceProvider);
   // Provider 创建时主动初始化，避免首次加密操作时的冷启动延迟
-  // initialize() 是幂等的，重复调用无副作用
+  // 首次操作也可按需初始化。
   return FallbackCryptoService(integrityService)..initialize();
 }
 
 /// 完整性校验服务 Provider
 ///
-/// 提供全局单例的 IntegrityService 实例，用于计算和验证文件哈希。
+/// 由 Riverpod 管理并自动释放的 IntegrityService 实例，用于计算和验证文件哈希。
 ///
 /// 使用方式：
 /// ```dart
@@ -42,7 +42,7 @@ IntegrityService integrityService(IntegrityServiceRef ref) {
 
 /// 文件 I/O 服务 Provider
 ///
-/// 提供全局单例的 FileIOService 实例，用于文件读取和写入操作。
+/// 由 Riverpod 管理并自动释放的 FileIOService 实例，用于文件读取和写入操作。
 ///
 /// 使用方式：
 /// ```dart
@@ -56,7 +56,7 @@ FileIOService fileIOService(FileIOServiceRef ref) {
 
 /// 文件选择服务 Provider
 ///
-/// 提供全局单例的 FileSelectionService 实例，用于跨平台文件选择操作。
+/// 由 Riverpod 管理并自动释放的 FileSelectionService 实例，用于跨平台文件选择操作。
 ///
 /// 使用方式：
 /// ```dart
@@ -70,7 +70,7 @@ FileSelectionService fileSelectionService(FileSelectionServiceRef ref) {
 
 /// 草稿管理器 Provider
 ///
-/// 提供全局单例的 DraftManager 实例，用于内存草稿的保存和加载。
+/// 由 Riverpod 管理并自动释放的 DraftManager 实例，用于内存草稿的保存和加载。
 ///
 /// 使用方式：
 /// ```dart

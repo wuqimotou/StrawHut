@@ -368,6 +368,24 @@ abstract class AppLocalizations {
   /// **'卡片图片已保存到相册'**
   String get pngSavedToPhotos;
 
+  /// No description provided for @keyExportSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'密钥文件已保存。'**
+  String get keyExportSaved;
+
+  /// No description provided for @keyExportCancelled.
+  ///
+  /// In zh, this message translates to:
+  /// **'已取消导出密钥文件，请另行保管下方密钥。'**
+  String get keyExportCancelled;
+
+  /// No description provided for @keyExportFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'卡片已保存，但密钥文件导出失败。请复制并保管下方密钥。'**
+  String get keyExportFailed;
+
   /// 密钥文件保存成功提示
   ///
   /// In zh, this message translates to:
@@ -431,7 +449,7 @@ abstract class AppLocalizations {
   /// PNG 发布前强确认弹框正文
   ///
   /// In zh, this message translates to:
-  /// **'PNG 知识卡片将加密数据嵌入图像像素，必须以原图方式发送（不压缩、不转格式、不二次截图），否则接收方将无法解密。是否确认了解并继续发布？'**
+  /// **'加密卡片保存在 PNG 元数据中。请发送原始 PNG 文件。压缩、转格式或截图可能丢失卡片，即使封面仍能显示。继续发布吗？'**
   String get pngOriginalImageConfirmBody;
 
   /// PNG 强确认弹框的继续发布按钮
@@ -485,7 +503,7 @@ abstract class AppLocalizations {
   /// 保险库安全提示
   ///
   /// In zh, this message translates to:
-  /// **'保存的暗号将存储在设备安全区域中，除您主动保存的暗号外，零持久化存储'**
+  /// **'暗号保存在本设备的安全存储中。你可以在保险库中选择、删除或清空已保存的暗号。'**
   String get vaultSecurityNote;
 
   /// 添加暗号对话框标题
@@ -509,7 +527,7 @@ abstract class AppLocalizations {
   /// 保存暗号安全风险警告
   ///
   /// In zh, this message translates to:
-  /// **'保存暗号到本地将违反 StrawHut 的“零持久化存储”隐私承诺。虽然暗号会使用设备安全存储机制加密保存，但任何持久化存储都存在理论上的安全风险。'**
+  /// **'保存后，关闭应用仍会保留此暗号。请确认你愿意在这台设备上保存它。'**
   String get savePassphraseWarning;
 
   /// 保存暗号风险确认复选框
@@ -824,6 +842,48 @@ abstract class AppLocalizations {
   /// **'文件类型：{type}'**
   String fileType(String type);
 
+  /// No description provided for @legacyKeyLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'原密钥（Base64）'**
+  String get legacyKeyLabel;
+
+  /// No description provided for @migrationOutputError.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法保存或验证新卡片。请选择未使用的文件名，并检查存储空间。'**
+  String get migrationOutputError;
+
+  /// No description provided for @migrationInputError.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法解密旧卡片。请检查密钥或暗号以及文件内容。'**
+  String get migrationInputError;
+
+  /// No description provided for @cardReadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法读取卡片，请确认文件完整且格式受支持。'**
+  String get cardReadFailed;
+
+  /// No description provided for @shareReadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法读取分享的文件，请重新分享或从首页打开。'**
+  String get shareReadFailed;
+
+  /// No description provided for @firstSharedOnly.
+  ///
+  /// In zh, this message translates to:
+  /// **'一次只能打开一张卡片，已选择第一个文件。'**
+  String get firstSharedOnly;
+
+  /// No description provided for @migrationDownloads.
+  ///
+  /// In zh, this message translates to:
+  /// **'下载目录'**
+  String get migrationDownloads;
+
   /// 迁移对话框标题
   ///
   /// In zh, this message translates to:
@@ -833,7 +893,7 @@ abstract class AppLocalizations {
   /// 迁移成功提示
   ///
   /// In zh, this message translates to:
-  /// **'旧版文件已迁移，原文件仍保留。建议确认新文件可用后删除旧版文件。'**
+  /// **'新卡片已保存并通过回读验证。请使用原密钥或暗号打开。'**
   String get migrationSuccess;
 
   /// 迁移失败提示
@@ -875,13 +935,13 @@ abstract class AppLocalizations {
   /// 旧版文件格式提示消息
   ///
   /// In zh, this message translates to:
-  /// **'此文件为旧版格式，需要迁移后才能查看。请使用\"迁移旧版文件\"功能进行转换。'**
+  /// **'输入原密钥或暗号，将旧卡片另存为 v2.1 文件。原文件保持不变。'**
   String get legacyFileFormatMessage;
 
   /// 文件需要迁移提示
   ///
   /// In zh, this message translates to:
-  /// **'此文件需要迁移后才能查看'**
+  /// **'已返回首页，原文件未修改。'**
   String get legacyFileMigrationRequired;
 
   /// 迁移按钮
@@ -1051,6 +1111,102 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'校验中...'**
   String get verifying;
+
+  /// No description provided for @returnHome.
+  ///
+  /// In zh, this message translates to:
+  /// **'返回首页'**
+  String get returnHome;
+
+  /// No description provided for @guideTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'使用教程'**
+  String get guideTitle;
+
+  /// No description provided for @guideDone.
+  ///
+  /// In zh, this message translates to:
+  /// **'我知道了'**
+  String get guideDone;
+
+  /// No description provided for @guideRepository.
+  ///
+  /// In zh, this message translates to:
+  /// **'GitHub 仓库'**
+  String get guideRepository;
+
+  /// No description provided for @guideCreateTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'1. 创建知识卡片'**
+  String get guideCreateTitle;
+
+  /// No description provided for @guideCreateBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'点击首页的“发布知识卡片”，选择“富文本编辑”或“直接加密文件”。编辑完成后点击“发布”。在发布界面确认标题、发布者代号、描述和标签。'**
+  String get guideCreateBody;
+
+  /// No description provided for @guideKeyTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'2. 选择加密模式'**
+  String get guideKeyTitle;
+
+  /// No description provided for @guideKeyBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'随机密钥模式会生成密钥。请复制密钥，或勾选导出 .key 文件并确认已保存。密钥与卡片请分开发送。\n协商密钥模式使用双方约定的暗号。暗号至少需要 8 个字符，且须通过强度检查。'**
+  String get guideKeyBody;
+
+  /// No description provided for @guideFormatTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'3. 保存和分享'**
+  String get guideFormatTitle;
+
+  /// No description provided for @guideFormatBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'两种来源都可以保存为 .straw。富文本还可以保存为 PNG。加密卡片存放在 PNG 元数据中，请发送原文件，避免压缩、转格式或截图。'**
+  String get guideFormatBody;
+
+  /// No description provided for @guideOpenTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'4. 打开知识卡片'**
+  String get guideOpenTitle;
+
+  /// No description provided for @guideOpenBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'点击“解密知识卡片”，选择 .straw 或原始 PNG。输入密钥、导入 .key 文件，或输入暗号、从保险库选择暗号。校验通过后，可阅读富文本、文本和 Markdown。其他文件请保存后打开。'**
+  String get guideOpenBody;
+
+  /// No description provided for @guideVaultTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'5. 暗号保险库'**
+  String get guideVaultTitle;
+
+  /// No description provided for @guideVaultBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'通过首页的保险库图标管理暗号。保险库使用本设备的安全存储，最多保留 10 条暗号。关闭应用后仍会保留已保存的暗号。'**
+  String get guideVaultBody;
+
+  /// No description provided for @guidePrivacyTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'6. 数据与隐私'**
+  String get guidePrivacyTitle;
+
+  /// No description provided for @guidePrivacyBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'加解密在本机完成。匿名模式只替换发布者代号，标题、标签和描述仍然可见。草稿只在内存中保留，解密时可能产生临时明文文件。你导出的文件会保留在保存位置。'**
+  String get guidePrivacyBody;
 }
 
 class _AppLocalizationsDelegate

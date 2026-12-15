@@ -1,5 +1,7 @@
 # StrawHut 代码清理与维护报告
 
+> 历史记录。以下版本标记、文件清单和验证结果仅描述该次清理。当前应用版本以 [pubspec.yaml](pubspec.yaml) 为准，最新检查见[验证记录](project-analysis/04-engineering.md)。
+
 ## 1. 范围与基线
 
 - 基线：`wuqimotou/StrawHut` 的 `main`，提交 `6c90a61`（v1.3.1）。

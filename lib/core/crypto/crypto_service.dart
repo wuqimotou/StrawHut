@@ -18,6 +18,11 @@ import 'package:strawhut/core/integrity/integrity_service.dart';
 import 'package:strawhut/core/utils/cancellation_token.dart';
 import 'package:strawhut/core/utils/memory_utils.dart';
 
+/// 按原始顺序接收密文。调用方等待每次写入完成，再处理下一块。
+typedef EncryptedChunkWriter = Future<void> Function(
+  ChunkInfo chunk, int totalChunks, int payloadSize,
+);
+
 /// 加密服务接口
 ///
 /// 定义 StrawHut 核心加密/解密操作的契约。
@@ -43,12 +48,8 @@ abstract class ICryptoService {
 
   /// 清理敏感数据
   ///
-  /// 将内存中所有敏感数据引用置 null，降低内存泄露风险。
-  ///
-  /// 清理内容包括：
-  /// - 加密/解密密钥（字节数组）
-  /// - 明文内容（如适用）
-  /// - 其他临时敏感变量
+  /// 服务内部的清理钩子。当前两个无状态实现均为空操作。
+  /// 调用方仍需处理自己持有的字节数组和引用。
   ///
   /// 注意事项：
   /// - Dart 的 GC 机制不可控，无法强制立即回收
@@ -64,7 +65,7 @@ abstract class ICryptoService {
   /// 参数说明：
   /// - [passphrase]: 用户输入的口令
   /// - [salt]: 16 字节盐值（由 CSPRNG 生成）
-  /// - [iterations]: PBKDF2 迭代次数，默认为 [KDF_ITERATIONS]（100000）
+  /// - [iterations]: 新发布默认用 [KDF_ITERATIONS]，解密时传入文件头记录的值。
   ///
   /// 返回值：派生出的 32 字节密钥
   ///
@@ -130,8 +131,8 @@ abstract class ICryptoService {
 
   /// 流式加密（大文件场景）
   ///
-  /// 从源文件逐块读取数据并加密，避免将整个文件加载到内存。
-  /// 适用于大文件（视频、PDF 等）的加密场景。
+  /// 逐块读取文件。指定 [onChunk] 时将分块交给写入器，返回的 chunks 为空。
+  /// 未指定时保留原有的分块列表返回方式。
   ///
   /// 参数说明：
   /// - [sourcePath]: 源文件路径
@@ -149,6 +150,7 @@ abstract class ICryptoService {
     void Function(int current, int total)? onProgress,
     bool useV21Security = true,
     CancellationToken? cancellationToken,
+    EncryptedChunkWriter? onChunk,
   });
 
   /// 流式解密（大文件场景）
@@ -221,7 +223,7 @@ abstract class ICryptoService {
 ///
 /// 依赖的第三方库：
 /// - `encrypt` 包：提供高层 AES-256-GCM 加密 API
-/// - `pointycastle` 包（通过 encrypt 间接使用）：底层密码学原语
+/// - `pointycastle` 包：直接用于 v2.1 GCM、PBKDF2 和 HMAC
 ///
 /// 使用示例：
 /// ```dart
@@ -565,14 +567,14 @@ class CryptoService implements ICryptoService {
 
   /// 流式加密（大文件场景）
   ///
-  /// 使用 dart:io File.openRead() 从源文件逐块读取数据并加密，
+  /// 通过 RandomAccessFile 从源文件逐块读取数据并加密，
   /// 避免将整个文件加载到内存。适用于大文件（视频、PDF 等）的加密场景。
   ///
   /// 实现步骤：
   /// 1. 获取文件大小，计算总分块数
   /// 2. 读取第一块数据，构造含元数据前缀的第一个分块明文
   /// 3. 使用 AES-256-GCM 加密每个分块
-  /// 4. 返回 EncryptResult
+  /// 4. 按序调用 onChunk，或在无回调时将分块放入 EncryptResult。
   @override
   Future<EncryptResult> encryptStream({
     required String sourcePath,
@@ -582,6 +584,7 @@ class CryptoService implements ICryptoService {
     void Function(int current, int total)? onProgress,
     bool useV21Security = true,
     CancellationToken? cancellationToken,
+    EncryptedChunkWriter? onChunk,
   }) async {
     cancellationToken?.throwIfCancelled();
     _validateKeyLength(key);
@@ -624,7 +627,9 @@ class CryptoService implements ICryptoService {
       // ---- 第一个分块 ----
       final firstPayloadSize = min(firstChunkPayloadCapacity, fileSize);
       final firstPayloadData = await raf.read(firstPayloadSize);
-
+      if (firstPayloadData.length != firstPayloadSize) {
+        throw const FileSystemException('Source file size changed');
+      }
       final firstChunkPlaintext = Uint8List(2 + metadataLen + firstPayloadSize);
       firstChunkPlaintext[0] = metadataLen & 0xFF;
       firstChunkPlaintext[1] = (metadataLen >> 8) & 0xFF;
@@ -648,9 +653,12 @@ class CryptoService implements ICryptoService {
         ),
       );
       cancellationToken?.throwIfCancelled();
-      chunks.add(
-        ChunkInfo(iv: firstResult.iv, encryptedData: firstResult.encryptedData),
-      );
+      final first = ChunkInfo(iv: firstResult.iv, encryptedData: firstResult.encryptedData);
+      if (onChunk == null) {
+        chunks.add(first);
+      } else {
+        await onChunk(first, totalChunks, fileSize);
+      }
       onProgress?.call(1, totalChunks);
 
       // ---- 后续分块 ----
@@ -660,12 +668,14 @@ class CryptoService implements ICryptoService {
         final remaining = fileSize - await raf.position();
         final readSize = min(chunkSize, remaining);
         final chunkData = await raf.read(readSize);
-
+        if (chunkData.length != readSize) {
+          throw const FileSystemException('Source file size changed');
+        }
         // 使用 compute 在后台 Isolate 中加密每个分块
         final chunkResult = await compute(
           _encryptChunkInIsolate,
           _ChunkEncryptParams(
-            plaintext: Uint8List.fromList(chunkData),
+            plaintext: chunkData,
             key: key,
             chunkIndex: chunkIndex,
             totalChunks: totalChunks,
@@ -673,17 +683,23 @@ class CryptoService implements ICryptoService {
           ),
         );
         cancellationToken?.throwIfCancelled();
-        chunks.add(
-          ChunkInfo(
-            iv: chunkResult.iv,
-            encryptedData: chunkResult.encryptedData,
-          ),
+        final chunk = ChunkInfo(
+          iv: chunkResult.iv,
+          encryptedData: chunkResult.encryptedData,
         );
+        if (onChunk == null) {
+          chunks.add(chunk);
+        } else {
+          await onChunk(chunk, totalChunks, fileSize);
+        }
 
         chunkIndex++;
         onProgress?.call(chunkIndex, totalChunks);
       }
-
+      cancellationToken?.throwIfCancelled();
+      if (await raf.length() != fileSize) {
+        throw const FileSystemException('Source file size changed');
+      }
       return EncryptResult(
         chunks: chunks,
         chunkSize: chunkSize,

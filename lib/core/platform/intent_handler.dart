@@ -1,125 +1,68 @@
-import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:strawhut/core/platform/android_file_saver.dart';
+import 'package:strawhut/core/utils/temp_file_manager.dart';
 
-/// Android Intent 处理器
-///
-/// 负责接收来自外部应用分享的文件（.straw / .png）。
-/// 使用 receive_sharing_intent 包监听 Android Intent。
-///
-/// 使用场景：
-/// - 应用运行时接收分享的文件（通过 getMediaStream）
-/// - 应用通过 Intent 启动时获取初始分享文件（通过 getInitialMedia）
-///
-/// 架构位置：核心服务层 -> 平台桥接层
-class IntentHandler {
+class SharedCardSource {
+  const SharedCardSource.path(this.path, {this.temporary = false})
+      : data = null;
+  const SharedCardSource.bytes(this.data)
+      : path = null,
+        temporary = false;
 
-  /// 获取 IntentHandler 单例实例
-  factory IntentHandler() => _instance;
+  final String? path;
+  final (Uint8List, String)? data;
+  final bool temporary;
 
-  IntentHandler._internal();
-  static final IntentHandler _instance = IntentHandler._internal();
-
-  /// 广播流，用于分发接收到的共享文件列表
-  final _sharedFilesController =
-      StreamController<List<SharedMediaFile>>.broadcast();
-
-  /// 共享文件流，供外部监听
-  Stream<List<SharedMediaFile>> get sharedFilesStream =>
-      _sharedFilesController.stream;
-
-  StreamSubscription<List<SharedMediaFile>>? _mediaSubscription;
-
-  /// 初始共享文件（应用通过 Intent 启动时获取）
-  List<SharedMediaFile>? _initialFiles;
-
-  /// 是否已初始化
-  bool _isInitialized = false;
-
-  /// 初始化 Intent 处理器
-  ///
-  /// 必须在应用启动后调用，且必须在 BuildContext 可用之后。
-  /// 该方法应只调用一次。
-  Future<void> initialize() async {
-    if (_isInitialized) return;
-
-    // 监听应用运行时接收到的共享文件
-    _mediaSubscription = ReceiveSharingIntent.instance.getMediaStream().listen(
-      (List<SharedMediaFile> files) {
-        if (files.isNotEmpty) {
-          debugPrint(
-              'IntentHandler: Received ${files.length} shared file(s) while running',);
-          _sharedFilesController.add(files);
-        }
-      },
-      onError: (Object err) {
-        debugPrint('IntentHandler: Stream error: $err');
-      },
-    );
-
-    // 获取应用通过 Intent 启动时的初始共享文件
-    _initialFiles = await ReceiveSharingIntent.instance.getInitialMedia();
-    if (_initialFiles != null && _initialFiles!.isNotEmpty) {
-      debugPrint(
-        'IntentHandler: Got ${_initialFiles!.length} initial shared file(s)',
-      );
-    }
-
-    _isInitialized = true;
+  Future<void> release() async {
+    if (temporary) await TempFileManager.deleteTempFile(path!);
   }
+}
 
-  /// 获取并消费初始共享文件（仅调用一次）
-  ///
-  /// 返回初始共享文件列表并清空内部缓存，确保不会重复消费。
-  List<SharedMediaFile>? consumeInitialFiles() {
-    final files = _initialFiles;
-    _initialFiles = null;
+/// Android 可能提供原始 URI，也可能由插件提供缓存文件路径。
+class IntentHandler {
+  final _plugin = ReceiveSharingIntent.instance;
+
+  Stream<List<SharedMediaFile>> get sharedFilesStream =>
+      _plugin.getMediaStream();
+
+  Future<List<SharedMediaFile>> takeInitialFiles() async {
+    final files = List<SharedMediaFile>.of(await _plugin.getInitialMedia());
+    if (files.isNotEmpty) {
+      try {
+        await _plugin.reset();
+      } on Exception {
+        // 即使插件未能清理初始事件，仍应处理本次已收到的文件。
+      }
+    }
     return files;
   }
 
-  /// 读取共享文件的字节数据
-  ///
-  /// 处理 file:// 和 content:// 两种 URI 格式。
-  /// 对于 content:// URI，尝试直接通过文件路径读取（某些文件管理器会提供实际路径）。
-  Future<Uint8List?> readFileBytes(SharedMediaFile file) async {
-    try {
-      final path = file.path;
-
-      if (path.startsWith('content://')) {
-        // content:// URI 无法直接通过 dart:io 读取。
-        // receive_sharing_intent 在某些情况下会解析出实际文件路径。
-        // 对于纯 content:// URI，需要在调用方使用 file_picker 的字节流 API 处理。
-        debugPrint('IntentHandler: content:// URI detected, path-level read not supported: $path');
-        return null;
+  Future<SharedCardSource> readCard(SharedMediaFile file) async {
+    final uri = Uri.tryParse(file.path);
+    final Uint8List bytes;
+    if (uri?.scheme == 'content') {
+      final input = await AndroidFileSaver.openSharedContent(file.path);
+      if (input is String) return SharedCardSource.path(input, temporary: true);
+      bytes = input as Uint8List;
+    } else {
+      final source =
+          uri?.scheme == 'file' ? File.fromUri(uri!) : File(file.path);
+      if (source.path.toLowerCase().endsWith('.straw')) {
+        if (await source.length() == 0) throw const FormatException();
+        return SharedCardSource.path(source.path);
       }
-
-      // file:// 或普通文件路径
-      final fileObj = File(path);
-      if (await fileObj.exists()) {
-        return await fileObj.readAsBytes();
-      }
-
-      debugPrint('IntentHandler: File does not exist: $path');
-      return null;
-    } on Object catch (e) {
-      debugPrint('IntentHandler: Error reading shared file bytes: $e');
-      return null;
+      bytes = await source.readAsBytes();
     }
-  }
-
-  /// 获取共享文件的文件名
-  String getFileName(SharedMediaFile file) {
-    final path = file.path;
-    final segments = path.split('/');
-    return segments.last;
-  }
-
-  /// 释放资源
-  void dispose() {
-    _mediaSubscription?.cancel();
-    _sharedFilesController.close();
-    _isInitialized = false;
+    if (bytes.isEmpty) throw const FormatException();
+    // 文件提供器可能只给出数字 ID，或插件缓存路径没有原始扩展名。
+    const png = [137, 80, 78, 71, 13, 10, 26, 10];
+    final isPng = bytes.length >= png.length &&
+        png.asMap().entries.every((e) => bytes[e.key] == e.value);
+    return SharedCardSource.bytes(
+      (bytes, isPng ? 'shared.png' : 'shared.straw'),
+    );
   }
 }

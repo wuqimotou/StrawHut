@@ -154,6 +154,17 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pngSavedToPhotos => 'Card image saved to Photos';
 
   @override
+  String get keyExportSaved => 'Key file saved.';
+
+  @override
+  String get keyExportCancelled =>
+      'Key file export cancelled. Keep the key below.';
+
+  @override
+  String get keyExportFailed =>
+      'Card saved, but key export failed. Copy and keep the key below.';
+
+  @override
   String get keySavedToDownloads => 'Key file saved to Downloads';
 
   @override
@@ -190,7 +201,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pngOriginalImageConfirmBody =>
-      'PNG knowledge cards embed encrypted data into image pixels. You MUST send it as the original image (no compression, no format conversion, no re-screenshot), otherwise the recipient will not be able to decrypt it. Do you confirm you understand and want to continue publishing?';
+      'The encrypted card is stored in PNG metadata. Send the original PNG file. Compression, conversion or a screenshot can leave the cover intact while removing the card. Continue publishing?';
 
   @override
   String get confirmPublish => 'Confirm Publish';
@@ -221,7 +232,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get vaultSecurityNote =>
-      'Saved passphrases are stored in device secure storage. Zero persistent storage except your saved passphrases.';
+      'The vault uses secure storage on this device. You can select, delete or clear saved passphrases.';
 
   @override
   String get addPassphraseTitle => 'Add Passphrase';
@@ -234,7 +245,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get savePassphraseWarning =>
-      'Saving passphrases locally will modify StrawHut\'s \"zero persistent storage\" privacy commitment. Although passphrases are encrypted using device secure storage, any persistent storage carries theoretical security risks.';
+      'This device will keep the passphrase in secure storage after you close the app. Only save it if you want it to remain on this device.';
 
   @override
   String get savePassphraseConfirm => 'I understand the risk and agree to save';
@@ -422,11 +433,37 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get legacyKeyLabel => 'Original key (Base64)';
+
+  @override
+  String get migrationOutputError =>
+      'Could not save or verify the copy. Choose a new file name and check available space.';
+
+  @override
+  String get migrationInputError =>
+      'Could not decrypt the old card. Check the key or passphrase and the file.';
+
+  @override
+  String get cardReadFailed =>
+      'Cannot read this card. Check the file and its format.';
+
+  @override
+  String get shareReadFailed =>
+      'Cannot read the shared file. Share it again or open it from Home.';
+
+  @override
+  String get firstSharedOnly =>
+      'Only the first shared file will open. Share other cards separately.';
+
+  @override
+  String get migrationDownloads => 'Downloads';
+
+  @override
   String get migrationTitle => 'Migrate Legacy File';
 
   @override
   String get migrationSuccess =>
-      'Migration complete. Original file is preserved. You may delete the old file after confirming the new one works.';
+      'Saved and verified the new card. Open it with the original key or passphrase.';
 
   @override
   String migrationFailed(String error) {
@@ -452,11 +489,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get legacyFileFormatMessage =>
-      'This file is in legacy format and needs to be migrated before viewing. Please use the \'Migrate Legacy File\' function.';
+      'Enter the original key or passphrase to save a v2.1 copy. The original file will be kept.';
 
   @override
   String get legacyFileMigrationRequired =>
-      'This file needs to be migrated before viewing';
+      'Back on the home screen. The original file is unchanged.';
 
   @override
   String get migrate => 'Migrate';
@@ -550,4 +587,58 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get verifying => 'Verifying...';
+
+  @override
+  String get returnHome => 'Back to home';
+
+  @override
+  String get guideTitle => 'Using StrawHut';
+
+  @override
+  String get guideDone => 'Got it';
+
+  @override
+  String get guideRepository => 'GitHub repository';
+
+  @override
+  String get guideCreateTitle => '1. Create a card';
+
+  @override
+  String get guideCreateBody =>
+      'Choose 发布知识卡片 on the home screen. Select 富文本编辑 to write a card, then tap Publish. To encrypt an existing file, select 直接加密文件. Review the title, publisher alias, description and tags before publishing.';
+
+  @override
+  String get guideKeyTitle => '2. Choose how to unlock the card';
+
+  @override
+  String get guideKeyBody =>
+      'In random key mode, copy the key or choose to export a .key file and confirm it was saved. Send the key separately from the card.\nIn passphrase mode, agree on a passphrase of at least 8 characters that passes the strength check.';
+
+  @override
+  String get guideFormatTitle => '3. Save and share';
+
+  @override
+  String get guideFormatBody =>
+      'Both sources support .straw files. Rich text also supports PNG. The encrypted card is in the PNG metadata. Share the original file to preserve it.';
+
+  @override
+  String get guideOpenTitle => '4. Open a card';
+
+  @override
+  String get guideOpenBody =>
+      'Select 解密知识卡片 and choose a .straw file or the original PNG. Enter a key, import a .key file, or type or select a passphrase. After verification you can read rich text, plain text and Markdown. Save other files to open them.';
+
+  @override
+  String get guideVaultTitle => '5. Passphrase vault';
+
+  @override
+  String get guideVaultBody =>
+      'Manage up to 10 passphrases from the vault icon on the home screen. Saved entries remain in device secure storage after you close the app.';
+
+  @override
+  String get guidePrivacyTitle => '6. Data and privacy';
+
+  @override
+  String get guidePrivacyBody =>
+      'Encryption and decryption run locally. Anonymous mode changes the publisher alias. Titles, tags and descriptions remain visible. Drafts stay in memory. Decryption may create temporary plaintext files. Exported files remain where you save them.';
 }

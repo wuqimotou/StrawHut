@@ -6,7 +6,7 @@ part 'migration_provider.g.dart';
 
 /// 迁移服务 Provider
 ///
-/// 提供全局单例的 MigrationService 实例，用于将旧版 JSON 格式的 .straw 文件
+/// 提供可自动释放的 MigrationService，用于将旧版 JSON 格式的 .straw 文件
 /// 迁移到新版二进制格式。
 ///
 /// 使用方式：

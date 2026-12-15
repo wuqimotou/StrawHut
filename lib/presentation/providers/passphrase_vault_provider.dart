@@ -6,7 +6,7 @@ part 'passphrase_vault_provider.g.dart';
 
 /// 暗号保险库服务 Provider
 ///
-/// 提供全局单例的 PassphraseVaultService 实例，用于暗号的增删查操作。
+/// 自动释放的暗号库服务。已保存条目存放在设备安全存储中。
 @riverpod
 PassphraseVaultService passphraseVaultService(PassphraseVaultServiceRef ref) {
   return PassphraseVaultService();

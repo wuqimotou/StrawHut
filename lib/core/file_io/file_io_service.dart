@@ -6,7 +6,9 @@ import 'package:path/path.dart' as p;
 import 'package:strawhut/core/crypto/crypto_constants.dart';
 import 'package:strawhut/core/crypto/crypto_models/chunk_info.dart';
 import 'package:strawhut/core/errors/file_exception.dart';
+import 'package:strawhut/core/file_io/binary_header.dart';
 import 'package:strawhut/core/file_io/file_extensions.dart';
+import 'package:strawhut/core/file_io/legacy_card.dart';
 import 'package:strawhut/core/integrity/integrity_service.dart';
 import 'package:strawhut/core/utils/cover_image_service.dart';
 import 'package:strawhut/core/validation/format_validator.dart';
@@ -18,7 +20,7 @@ import 'package:strawhut/data/models/straw_file.dart';
 /// 文件 I/O 服务接口
 ///
 /// 定义 StrawHut 文件系统操作的契约，负责：
-/// - 读取和写入二进制 .straw 知识卡片文件（v2.0 格式）
+/// - 按模型版本读写 .straw v2.0 和 v2.1，普通发布使用 v2.1
 /// - 读取和写入 .key 密钥文件
 /// - 验证文件扩展名的正确性
 ///
@@ -177,7 +179,7 @@ abstract class IFileIOService {
   /// 构建二进制 .straw 文件字节数据并同步计算完整性哈希
   ///
   /// 一次调用同时完成：
-  /// 1. 构造 hash='' 版本的完整 bytes
+  /// 1. 使用已写入空摘要头的增量校验器
   /// 2. 通过 [integritySink] 边构造边算哈希（避免单独的哈希计算 pass）
   /// 3. 用真实哈希重建 header，复用 chunks 部分
   ///
@@ -200,7 +202,7 @@ abstract class IFileIOService {
 /// 文件 I/O 服务实现
 ///
 /// 实现 [IFileIOService] 接口，使用 dart:io 的 File 类执行实际的文件操作。
-/// 支持 .straw v2.0 二进制容器格式的读写。
+/// 负责二进制容器的结构解析，解密与容器校验由调用方完成。
 ///
 /// 依赖的第三方库：
 /// - `path`：跨平台路径操作（提取扩展名、拼接路径等）
@@ -213,11 +215,11 @@ abstract class IFileIOService {
 /// - 所有读取操作都会自动进行格式验证（安全防线）
 /// - 所有写入操作信任调用方传入的内容（格式由调用方保证）
 ///
-/// 二进制 .straw v2.0 文件格式：
+/// 二进制 .straw v2.x 文件格式：
 /// ```text
 /// 0x00000000    Magic Bytes            8 bytes    "STRAWHUT" (ASCII)
 /// 0x00000008    Format Version Major   2 bytes    uint16 LE, value = 2
-/// 0x0000000A    Format Version Minor   2 bytes    uint16 LE, value = 0
+/// 0x0000000A    Format Version Minor   2 bytes    uint16 LE, 0 or 1
 /// 0x0000000C    Header Size            4 bytes    uint32 LE, JSON header bytes
 /// 0x00000010    JSON Header            variable   UTF-8 JSON metadata
 /// 0x00000010+H  Chunk 1..N            variable   encrypted chunks
@@ -428,7 +430,7 @@ class FileIOService implements IFileIOService {
         );
       }
 
-      final strawFile = StrawFile.fromJson(jsonData);
+      final strawFile = _parseHeader(jsonData, majorVersion, minorVersion);
       // 分块数据为空列表 - 解密时需使用 decryptStream()
       return ParsedStrawFile(strawFile: strawFile, chunks: const []);
     } finally {
@@ -560,8 +562,16 @@ class FileIOService implements IFileIOService {
     final chunks = _parseChunks(bytes, chunksDataStart);
 
     // ========== 步骤 7：组装 ParsedStrawFile ==========
-    final strawFile = StrawFile.fromJson(jsonData);
+    final strawFile = _parseHeader(jsonData, majorVersion, minorVersion);
     return ParsedStrawFile(strawFile: strawFile, chunks: chunks);
+  }
+
+  StrawFile _parseHeader(Map<String, dynamic> json, int major, int minor) {
+    final file = StrawFile.fromJson(json);
+    if (file.formatVersion.major != major || file.formatVersion.minor != minor) {
+      throw const FileException('文件头版本与二进制版本不匹配', code: 'INVALID_FORMAT');
+    }
+    return file;
   }
 
   /// 写入 .straw 知识卡片文件
@@ -641,19 +651,8 @@ class FileIOService implements IFileIOService {
     required List<ChunkInfo> chunks,
     required IntegritySink integritySink,
   }) {
-    // IntegritySink 已在创建时更新了 header（hash='' 版本）
-    // 这里构造 bytes 时同步更新 chunks 部分
-
-    // 1. Magic + Version + HeaderSize + HeaderJson（hash='' 版本）
-    final builder = BytesBuilder()..add(STRAW_MAGIC_BYTES);
-    _writeUint16LE(builder, BINARY_FORMAT_MAJOR);
-    _writeUint16LE(builder, BINARY_FORMAT_MINOR);
-    final headerJson = strawFileForHash.assembleHeaderToJson();
-    final headerBytes = Uint8List.fromList(utf8.encode(headerJson));
-    _writeUint32LE(builder, headerBytes.length);
-    builder.add(headerBytes);
-
-    // 2. Chunks（同时更新 integritySink）
+    // 校验器已包含空摘要头，构造时只需追加各分块。
+    final builder = BytesBuilder(copy: false);
     for (final chunk in chunks) {
       builder.add(chunk.iv);
       integritySink.updateChunkIv(chunk.iv);
@@ -671,12 +670,12 @@ class FileIOService implements IFileIOService {
       integritySink.updateChunkCipher(chunk.encryptedData);
     }
 
-    final bytesWithoutHash = builder.toBytes();
+    final chunkBytes = builder.takeBytes();
 
-    // 3. Finalize 得到 hash
+    // 完成摘要计算
     final hash = integritySink.finalize();
 
-    // 4. 用真实 hash 重建 header，复用 chunks 部分（避免重新遍历所有 chunks）
+    // 用真实摘要重建头，复用已拼接的分块。
     final strawFileWithHash = StrawFile(
       formatVersion: strawFileForHash.formatVersion,
       meta: strawFileForHash.meta,
@@ -686,17 +685,9 @@ class FileIOService implements IFileIOService {
         hashAlgorithm: strawFileForHash.integrity.hashAlgorithm,
       ),
     );
-    final headerJsonReal = strawFileWithHash.assembleHeaderToJson();
-    final headerBytesReal = Uint8List.fromList(utf8.encode(headerJsonReal));
-
-    final chunksOffset = STRAW_MAGIC_BYTES.length + 4 + 4 + headerBytes.length;
-    final finalBuilder = BytesBuilder()..add(STRAW_MAGIC_BYTES);
-    _writeUint16LE(finalBuilder, BINARY_FORMAT_MAJOR);
-    _writeUint16LE(finalBuilder, BINARY_FORMAT_MINOR);
-    _writeUint32LE(finalBuilder, headerBytesReal.length);
-    finalBuilder
-      ..add(headerBytesReal)
-      ..add(bytesWithoutHash.sublist(chunksOffset));
+    final finalBuilder = BytesBuilder(copy: false)
+      ..add(encodeBinaryHeader(strawFileWithHash))
+      ..add(chunkBytes);
 
     return (bytes: finalBuilder.toBytes(), hash: hash);
   }
@@ -747,7 +738,7 @@ class FileIOService implements IFileIOService {
       );
     }
 
-    // 提取的是 Base64 编码的二进制 .straw 数据，直接按二进制格式解析
+    if (isLegacyJson(strawBinaryData)) throw LegacyCardFound(strawBinaryData);
     return readStrawFileFromBytes(strawBinaryData);
   }
 
@@ -869,27 +860,9 @@ class FileIOService implements IFileIOService {
   /// Header Size (4B) + JSON Header (variable) + Chunks (variable)
   /// ```
   Uint8List _buildBinaryFile(StrawFile strawFile, List<ChunkInfo> chunks) {
-    // 1. Magic Bytes: "STRAWHUT" (8 bytes)
-    final builder = BytesBuilder()..add(STRAW_MAGIC_BYTES);
+    final builder = BytesBuilder()..add(encodeBinaryHeader(strawFile));
 
-    // 2. Format Version Major (2 bytes uint16 LE)
-    _writeUint16LE(builder, BINARY_FORMAT_MAJOR);
-
-    // 3. Format Version Minor (2 bytes uint16 LE)
-    // 新文件写入 v2.1（minor=1），启用 AAD + HMAC-SHA256 容器认证
-    _writeUint16LE(builder, BINARY_FORMAT_MINOR);
-
-    // 4. JSON Header
-    final headerJson = strawFile.assembleHeaderToJson();
-    final headerBytes = Uint8List.fromList(utf8.encode(headerJson));
-
-    // 5. Header Size (4 bytes uint32 LE)
-    _writeUint32LE(builder, headerBytes.length);
-
-    // 6. JSON Header bytes
-    builder.add(headerBytes);
-
-    // 7. 分块数据
+    // 分块数据
     for (final chunk in chunks) {
       // Chunk IV (16 bytes)
       builder.add(chunk.iv);
@@ -1002,14 +975,5 @@ class FileIOService implements IFileIOService {
       ..addByte((value >> 8) & 0xFF)
       ..addByte((value >> 16) & 0xFF)
       ..addByte((value >> 24) & 0xFF);
-  }
-
-  /// 写入 2 字节小端序 uint16
-  ///
-  /// 将 [value] 以 2 字节小端序格式写入 [builder]。
-  void _writeUint16LE(BytesBuilder builder, int value) {
-    builder
-      ..addByte(value & 0xFF)
-      ..addByte((value >> 8) & 0xFF);
   }
 }

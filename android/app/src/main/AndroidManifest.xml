@@ -38,6 +38,7 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="application/json" />
+                <data android:mimeType="application/octet-stream" />
                 <data android:pathPattern=".*\\.straw" />
             </intent-filter>
 
@@ -68,6 +69,8 @@
             <!-- ACTION_SEND_MULTIPLE: For batch sharing -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/json" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/png" />
             </intent-filter>

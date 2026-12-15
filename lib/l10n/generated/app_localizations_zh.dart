@@ -144,6 +144,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get pngSavedToPhotos => '卡片图片已保存到相册';
 
   @override
+  String get keyExportSaved => '密钥文件已保存。';
+
+  @override
+  String get keyExportCancelled => '已取消导出密钥文件，请另行保管下方密钥。';
+
+  @override
+  String get keyExportFailed => '卡片已保存，但密钥文件导出失败。请复制并保管下方密钥。';
+
+  @override
   String get keySavedToDownloads => '密钥文件已保存到下载文件夹';
 
   @override
@@ -179,7 +188,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get pngOriginalImageConfirmBody =>
-      'PNG 知识卡片将加密数据嵌入图像像素，必须以原图方式发送（不压缩、不转格式、不二次截图），否则接收方将无法解密。是否确认了解并继续发布？';
+      '加密卡片保存在 PNG 元数据中。请发送原始 PNG 文件。压缩、转格式或截图可能丢失卡片，即使封面仍能显示。继续发布吗？';
 
   @override
   String get confirmPublish => '确认发布';
@@ -208,7 +217,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get vaultSecurityNote => '保存的暗号将存储在设备安全区域中，除您主动保存的暗号外，零持久化存储';
+  String get vaultSecurityNote => '暗号保存在本设备的安全存储中。你可以在保险库中选择、删除或清空已保存的暗号。';
 
   @override
   String get addPassphraseTitle => '添加暗号';
@@ -220,8 +229,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get passphraseLabelHint => '例如：团队暗号';
 
   @override
-  String get savePassphraseWarning =>
-      '保存暗号到本地将违反 StrawHut 的“零持久化存储”隐私承诺。虽然暗号会使用设备安全存储机制加密保存，但任何持久化存储都存在理论上的安全风险。';
+  String get savePassphraseWarning => '保存后，关闭应用仍会保留此暗号。请确认你愿意在这台设备上保存它。';
 
   @override
   String get savePassphraseConfirm => '我已了解风险，同意保存';
@@ -399,10 +407,31 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get legacyKeyLabel => '原密钥（Base64）';
+
+  @override
+  String get migrationOutputError => '无法保存或验证新卡片。请选择未使用的文件名，并检查存储空间。';
+
+  @override
+  String get migrationInputError => '无法解密旧卡片。请检查密钥或暗号以及文件内容。';
+
+  @override
+  String get cardReadFailed => '无法读取卡片，请确认文件完整且格式受支持。';
+
+  @override
+  String get shareReadFailed => '无法读取分享的文件，请重新分享或从首页打开。';
+
+  @override
+  String get firstSharedOnly => '一次只能打开一张卡片，已选择第一个文件。';
+
+  @override
+  String get migrationDownloads => '下载目录';
+
+  @override
   String get migrationTitle => '迁移旧版文件';
 
   @override
-  String get migrationSuccess => '旧版文件已迁移，原文件仍保留。建议确认新文件可用后删除旧版文件。';
+  String get migrationSuccess => '新卡片已保存并通过回读验证。请使用原密钥或暗号打开。';
 
   @override
   String migrationFailed(String error) {
@@ -425,11 +454,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get legacyFileFormatTitle => '旧版文件格式';
 
   @override
-  String get legacyFileFormatMessage =>
-      '此文件为旧版格式，需要迁移后才能查看。请使用\"迁移旧版文件\"功能进行转换。';
+  String get legacyFileFormatMessage => '输入原密钥或暗号，将旧卡片另存为 v2.1 文件。原文件保持不变。';
 
   @override
-  String get legacyFileMigrationRequired => '此文件需要迁移后才能查看';
+  String get legacyFileMigrationRequired => '已返回首页，原文件未修改。';
 
   @override
   String get migrate => '迁移';
@@ -514,4 +542,58 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get verifying => '校验中...';
+
+  @override
+  String get returnHome => '返回首页';
+
+  @override
+  String get guideTitle => '使用教程';
+
+  @override
+  String get guideDone => '我知道了';
+
+  @override
+  String get guideRepository => 'GitHub 仓库';
+
+  @override
+  String get guideCreateTitle => '1. 创建知识卡片';
+
+  @override
+  String get guideCreateBody =>
+      '点击首页的“发布知识卡片”，选择“富文本编辑”或“直接加密文件”。编辑完成后点击“发布”。在发布界面确认标题、发布者代号、描述和标签。';
+
+  @override
+  String get guideKeyTitle => '2. 选择加密模式';
+
+  @override
+  String get guideKeyBody =>
+      '随机密钥模式会生成密钥。请复制密钥，或勾选导出 .key 文件并确认已保存。密钥与卡片请分开发送。\n协商密钥模式使用双方约定的暗号。暗号至少需要 8 个字符，且须通过强度检查。';
+
+  @override
+  String get guideFormatTitle => '3. 保存和分享';
+
+  @override
+  String get guideFormatBody =>
+      '两种来源都可以保存为 .straw。富文本还可以保存为 PNG。加密卡片存放在 PNG 元数据中，请发送原文件，避免压缩、转格式或截图。';
+
+  @override
+  String get guideOpenTitle => '4. 打开知识卡片';
+
+  @override
+  String get guideOpenBody =>
+      '点击“解密知识卡片”，选择 .straw 或原始 PNG。输入密钥、导入 .key 文件，或输入暗号、从保险库选择暗号。校验通过后，可阅读富文本、文本和 Markdown。其他文件请保存后打开。';
+
+  @override
+  String get guideVaultTitle => '5. 暗号保险库';
+
+  @override
+  String get guideVaultBody =>
+      '通过首页的保险库图标管理暗号。保险库使用本设备的安全存储，最多保留 10 条暗号。关闭应用后仍会保留已保存的暗号。';
+
+  @override
+  String get guidePrivacyTitle => '6. 数据与隐私';
+
+  @override
+  String get guidePrivacyBody =>
+      '加解密在本机完成。匿名模式只替换发布者代号，标题、标签和描述仍然可见。草稿只在内存中保留，解密时可能产生临时明文文件。你导出的文件会保留在保存位置。';
 }

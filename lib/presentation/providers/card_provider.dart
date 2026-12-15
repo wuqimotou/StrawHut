@@ -13,11 +13,11 @@ part 'card_provider.g.dart';
 ///
 /// 架构位置：应用层 - Riverpod Provider
 /// 状态类型：`AsyncValue<ParsedStrawFile?>`（异步数据流，支持 loading/success/error 状态）
-/// keepAlive: false（页面销毁后自动清空，不保留缓存）
+/// keepAlive: false（没有监听者时可自动释放）
 ///
 /// 使用场景：
-/// - HomeScreen 用户选择 .straw 文件后调用 loadFile
-/// - ReaderScreen 读取当前卡片数据展示元数据和内容
+/// - ReaderScreen 优先加载待处理字节，否则根据扩展名读取文件头或 PNG。
+/// - 页面拿到解析结果后展示公开元数据，再请求解密。
 ///
 /// 使用示例：
 /// ```dart

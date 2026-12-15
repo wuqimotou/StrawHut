@@ -386,7 +386,7 @@ class CoverImageService {
   /// 将二进制 .straw 数据嵌入 PNG 图片
   ///
   /// 将 [strawBinaryData] 进行 Base64 编码后嵌入 PNG 的 tEXt chunk 中。
-  /// v2.0 二进制格式下，嵌入的是完整的二进制 .straw 文件的 Base64 编码，
+  /// v2.x 二进制格式下，嵌入的是完整的二进制 .straw 文件的 Base64 编码，
   /// 而非 JSON 字符串。
   ///
   /// 参数：
@@ -417,7 +417,7 @@ class CoverImageService {
   /// 从 PNG 图片中提取二进制 .straw 数据
   ///
   /// 从 PNG 的 tEXt chunk 中提取 Base64 编码的数据，解码为原始字节数据。
-  /// v2.0 二进制格式下，提取的是完整的二进制 .straw 文件字节数据，
+  /// v2.x 二进制格式下，提取的是完整的二进制 .straw 文件字节数据，
   /// 需要由 FileIOService 进行二进制格式解析。
   ///
   /// 参数：[pngBytes] - PNG 图片字节数据

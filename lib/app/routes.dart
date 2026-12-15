@@ -80,8 +80,12 @@ final GoRouter appRouter = GoRouter(
     GoRoute(
       path: '/reader',
       name: 'reader',
-      builder: (BuildContext context, GoRouterState state) {
-        return const ReaderScreen();
+      pageBuilder: (BuildContext context, GoRouterState state) {
+        final share = state.uri.queryParameters['share'];
+        return MaterialPage<void>(
+          key: share == null ? state.pageKey : ValueKey('reader-share-$share'),
+          child: const ReaderScreen(),
+        );
       },
     ),
   ],

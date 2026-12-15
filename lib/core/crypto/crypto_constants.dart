@@ -9,7 +9,7 @@ import 'package:strawhut/data/models/integrity_info.dart' show IntegrityInfo;
 /// 安全特性：
 /// - AES-256：NIST 推荐的强加密标准，广泛用于金融和政府领域
 /// - GCM 模式：提供认证加密（AEAD），防止密文被篡改
-/// - 支持硬件加速（AES-NI 指令集），提升加密/解密性能
+/// - v2.1 容器分块由 Dart 的 PointyCastle 实现。
 const String ENCRYPTION_ALGORITHM_AES_256_GCM = 'AES-256-GCM';
 
 /// 密钥长度（字节）
@@ -26,7 +26,7 @@ const int KEY_LENGTH_BYTES = 32; // 256 bits
 /// IV/Nonce 长度（字节）- 旧版兼容
 ///
 /// 初始化向量（Initialization Vector）用于确保相同的明文每次加密产生不同的密文。
-/// 此为旧版 `encrypt` 包使用的 16 字节 IV 长度，新加密使用 [NATIVE_IV_LENGTH_BYTES]（12 字节）。
+/// 保留旧常量以兼容现有调用。容器记录使用 [CHUNK_IV_LENGTH_BYTES]。
 ///
 /// 安全说明：
 /// - IV 必须是加密安全的随机数
@@ -38,15 +38,15 @@ const int IV_LENGTH_BYTES = 16;
 /// 原生加密 IV/Nonce 长度（字节）
 ///
 /// NIST SP 800-38D 推荐的 GCM 模式标准 IV 长度（96 位）。
-/// 新加密使用此长度，解密同时支持 12 字节和 16 字节 IV。
+/// 仅指原生单次加密接口。二进制容器内的分块 IV 仍为 16 字节。
 const int NATIVE_IV_LENGTH_BYTES = 12;
 
 /// 哈希算法标识
 ///
 /// 定义 StrawHut 使用的完整性校验哈希算法。
 /// SHA-256（安全哈希算法 256 位）用于：
-/// 1. 验证 .straw 文件是否被篡改
-/// 2. 验证 .key 文件是否被篡改
+/// 1. v2.0 容器摘要和当前旧 JSON 迁移输出的摘要。
+/// 2. .key 可选摘要。发布生成的密钥文件默认留空。
 ///
 /// 安全特性：
 /// - 输出 256 位（32 字节）哈希值
@@ -66,9 +66,9 @@ const String HASH_ALGORITHM_SHA256 = 'SHA-256';
 /// - v2.1.0：GCM 绑定 AAD（chunk 序号+总数），外层 HMAC-SHA256
 ///
 /// 兼容性策略：
-/// - 主版本相同 → 正常读取
-/// - 文件主版本高于当前软件 → 拒绝读取，提示更新
-/// - 文件主版本低于当前软件 → 兼容模式读取
+/// - 二进制解析只接受主版本 2、次版本 0 或 1。
+/// - 旧 JSON 由阅读器单独识别。
+/// - 通过版本检查后还需解密并通过完整性校验。
 /// - 同主版本下，minor=0 走 v2.0 路径，minor=1 走 v2.1 路径
 const String STRAW_FORMAT_VERSION = '2.1.0';
 
@@ -123,16 +123,8 @@ const String KDF_ALGORITHM_PBKDF2 = 'PBKDF2-HMAC-SHA256';
 
 /// KDF 迭代次数
 ///
-/// PBKDF2 的迭代次数，600000 次为 OWASP Password Storage Cheat Sheet (2023)
-/// 对 PBKDF2-HMAC-SHA256 的当前推荐值。更高的迭代次数增加暴力破解成本，
-/// 同时保持可接受的派生耗时。
-///
-/// 兼容性说明：
-/// - 旧版本文件使用 100000 次迭代，文件头中存储实际的 kdf_iterations
-/// - 解密旧文件时按头部记录的迭代次数派生密钥，本常量仅用于新文件默认值
-/// - 旧文件无需迁移，仅在重新加密时使用新默认值
-///
-/// 性能参考：600000 次迭代在现代设备上约需 600-1800ms（在 isolate 中执行，不卡 UI）
+/// 普通暗号发布使用此默认值，解密时读取文件记录的 kdf_iterations。
+/// 历史默认值见 [KDF_ITERATIONS_LEGACY]。
 const int KDF_ITERATIONS = 600000;
 
 /// 旧版 KDF 迭代次数（兼容性常量）
@@ -179,7 +171,7 @@ const int CHUNK_IV_LENGTH_BYTES = 16;
 const int GCM_TAG_LENGTH_BYTES = 16;
 
 // ============================================================================
-// 二进制容器格式常量（.straw v2.0）
+// 二进制容器格式常量（.straw v2.x）
 // ============================================================================
 
 /// 二进制 .straw 文件 Magic Bytes
@@ -205,7 +197,7 @@ const int MAGIC_BYTES_LENGTH = 8;
 /// 二进制格式主版本号
 ///
 /// 位于二进制文件偏移 0x00000008，2 字节 uint16 LE。
-/// 当前值为 2，对应 .straw v2.0 格式。
+/// 当前值为 2，供 v2.0 和 v2.1 共用。
 const int BINARY_FORMAT_MAJOR = 2;
 
 /// 二进制格式次版本号

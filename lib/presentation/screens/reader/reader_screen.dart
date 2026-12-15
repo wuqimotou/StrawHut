@@ -8,11 +8,13 @@ import 'package:go_router/go_router.dart';
 import 'package:strawhut/app/neumorphic_tokens.dart';
 import 'package:strawhut/core/crypto/crypto_models/content_type_classifier.dart';
 import 'package:strawhut/core/crypto/crypto_models/encrypt_result.dart';
+import 'package:strawhut/core/file_io/legacy_card.dart';
 import 'package:strawhut/core/migration/migration_service.dart';
 import 'package:strawhut/core/utils/temp_file_manager.dart';
 import 'package:strawhut/data/models/parsed_straw_file.dart';
 import 'package:strawhut/l10n/l10n.dart';
 import 'package:strawhut/presentation/dialogs/decrypt_dialog/decrypt_dialog.dart';
+import 'package:strawhut/presentation/dialogs/migration_dialog/migration_dialog.dart';
 import 'package:strawhut/presentation/providers/card_provider.dart';
 import 'package:strawhut/presentation/providers/crypto_provider.dart';
 import 'package:strawhut/presentation/screens/reader/widgets/file_save_prompt.dart';
@@ -35,7 +37,7 @@ import 'package:strawhut/presentation/widgets/neumorphic_icon.dart';
 ///
 /// // 测试环境覆写
 /// container = ProviderContainer(overrides: [
-///   migrationCheckProvider.overrideWith((ref) => (_, __) async => false),
+///   migrationCheckProvider.overrideWith((ref) => (_) async => false),
 /// ]);
 /// ```
 final migrationCheckProvider = Provider<Future<bool> Function(String)>((ref) {
@@ -62,6 +64,9 @@ enum ReaderStatus {
   /// 正在加载文件
   loading,
 
+  /// 等待旧卡迁移对话框关闭
+  migrating,
+
   /// 文件加载失败
   error,
 
@@ -87,11 +92,11 @@ enum ReaderStatus {
 ///
 /// 架构位置：应用层（Presentation Layer）
 /// 路由路径：'/reader'（由 go_router 配置，通过 query 参数 path 传入文件路径）
-/// 依赖 Provider：CurrentCard（加载文件）、CryptoService（解密操作）
+/// 文件读取和解密服务由 Riverpod 提供，加载结果归当前页面所有。
 ///
 /// 状态管理流程：
-/// 1. 从 HomeScreen 传入文件路径（路由 query 参数）
-/// 2. loadFile() -> 读取并解析 .straw 文件
+/// 1. 优先使用待处理字节，其次读取路由中的文件路径
+/// 2. 按输入方式与扩展名读取完整数据或 .straw 文件头
 /// 3. 展示元数据预览（MetaPreview）
 /// 4. 自动弹出解密对话框（DecryptDialog）
 /// 5. 用户输入密钥 -> decrypt() -> 解密 + 完整性校验
@@ -101,7 +106,7 @@ enum ReaderStatus {
 /// 9. 离开页面时清理临时文件和敏感数据
 ///
 /// 使用场景：
-/// - 用户从 HomeScreen 点击"打开知识卡片"选择 .straw 文件
+/// - 用户从 HomeScreen 点击"解密知识卡片"选择 .straw 或 PNG 文件
 /// - 用户拖入 .straw 文件到 HomeScreen 的 DropZone
 /// - 解密成功后根据内容类型展示对应查看器
 class ReaderScreen extends ConsumerStatefulWidget {
@@ -165,8 +170,11 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     super.dispose();
   }
 
+  bool _saving = false;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_saving && state == AppLifecycleState.inactive) return;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached) {
@@ -186,214 +194,75 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     }
   }
 
-  /// 显示旧版文件格式迁移提示对话框
-  ///
-  /// 当检测到文件为旧版 JSON 格式时弹出，询问用户是否进行迁移。
-  /// 返回 true 表示用户选择迁移，false 表示取消。
-  Future<bool?> _showMigrationDialog() {
-    final l10n = AppLocalizations.of(context)!;
-    final tokens = NeumorphicTokens.ofContext(context);
-    return showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => Dialog(
-        backgroundColor: tokens.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                l10n.legacyFileFormatTitle,
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                  color: tokens.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                l10n.legacyFileFormatMessage,
-                style: TextStyle(
-                  fontSize: 14,
-                  color: tokens.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 24),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  NeumorphicButton(
-                    label: l10n.cancel,
-                    onPressed: () => Navigator.of(dialogContext).pop(false),
-                  ),
-                  const SizedBox(width: 12),
-                  NeumorphicButton(
-                    label: l10n.migrate,
-                    style: NeumorphicButtonStyle.primary,
-                    onPressed: () => Navigator.of(dialogContext).pop(true),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  (Uint8List, String)? _retryData;
+
+  bool get _active => mounted && (ModalRoute.of(context)?.isCurrent ?? false);
+
+  Future<void> _migrate(Uint8List bytes, String name) async {
+    if (!_active) return;
+    _retryData = null;
+    setState(() => _status = ReaderStatus.migrating);
+    await MigrationDialog.show(context, bytes: bytes, fileName: name);
+    if (mounted && _active) context.go('/');
   }
 
-  /// 加载知识卡片文件
-  ///
-  /// 从路由参数中获取文件路径，然后调用 CurrentCard Provider 加载文件。
-  /// 支持两种加载方式：
-  /// 1. 字节流加载（Android content:// URI / Intent 接收的文件）
-  /// 2. 路径加载（Windows 桌面端 / 已知文件路径）
-  ///
-  /// 流程：
-  /// 1. 检查 pendingFileBytesProvider 是否有待处理的字节
-  /// 2. 如果有字节，调用 loadFileFromBytes()
-  /// 3. 如果没有字节，从 go_router 的 state.uri.queryParameters 获取 path 参数
-  /// 4. 调用 ref.read(currentCardProvider.notifier).loadFile(filePath)
-  /// 5. 监听文件加载结果，更新 UI 状态
+  /// 字节只交给当前页面一次。新分享替换页面时，旧任务不得再打开弹窗。
   Future<void> _loadFile() async {
-    // 优先检查是否有待处理的字节（来自 Intent 或文件选择器）
-    final pendingData = ref.read(pendingFileBytesProvider);
-    if (pendingData != null) {
-      final bytes = pendingData.$1;
-      final fileName = pendingData.$2;
-
-      // Check if old format
-      if (MigrationService.isOldFormat(bytes)) {
-        if (mounted) {
-          final shouldMigrate = await _showMigrationDialog();
-          if (!mounted) return;
-          if (shouldMigrate ?? false) {
-            final l10n = AppLocalizations.of(context)!;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(l10n.legacyFileMigrationRequired)),
-            );
-            if (mounted) context.go('/');
-          } else {
-            if (mounted) context.go('/');
-          }
-        }
-        return;
-      }
-
-      // 从字节流加载（Android content:// URI / Intent 接收）
-      try {
-        final strawFile = await ref
-            .read(currentCardProvider.notifier)
-            .loadFileFromBytes(bytes, fileName: fileName);
-
-        // 清除待处理的字节
-        ref.read(pendingFileBytesProvider.notifier).state = null;
-
-        if (mounted) {
-          if (strawFile != null) {
-            setState(() {
-              _strawFile = strawFile;
-              _status = ReaderStatus.metaOnly;
-            });
-            _showDecryptDialog();
-          } else {
-            setState(() {
-              _status = ReaderStatus.error;
-              _errorMessage = '文件加载失败：文件内容为空';
-            });
-          }
-        }
-      } on Exception catch (e) {
-        if (mounted) {
-          setState(() {
-            _status = ReaderStatus.error;
-            _errorMessage = '文件加载异常：$e';
-          });
-        }
-      }
-      return;
+    if (!_active) return;
+    final pending = ref.read(pendingFileBytesProvider);
+    if (pending != null) {
+      _retryData = pending;
+      ref.read(pendingFileBytesProvider.notifier).state = null;
     }
-
-    // 从路由参数中获取文件路径
-    final state = GoRouterState.of(context);
-    final filePath = state.uri.queryParameters['path'];
-
-    // 验证路径是否为空
-    if (filePath == null || filePath.isEmpty) {
-      if (mounted) {
+    final data = _retryData;
+    final path = GoRouterState.of(context).uri.queryParameters['path'];
+    final io = ref.read(fileIOServiceProvider);
+    try {
+      final ParsedStrawFile result;
+      if (data != null) {
+        final (bytes, name) = data;
+        if (MigrationService.isOldFormat(bytes)) {
+          return _migrate(bytes, name);
+        }
+        result = name.toLowerCase().endsWith('.png')
+            ? await io.readStrawPngFromBytes(bytes)
+            : await io.readStrawFileFromBytes(bytes);
+      } else if (path != null && path.isNotEmpty) {
+        if (await ref.read(migrationCheckProvider)(path)) {
+          if (!_active) return;
+          return _migrate(await File(path).readAsBytes(), path);
+        }
+        if (!_active) return;
+        if (path.toLowerCase().endsWith('.straw')) {
+          _filePath = path;
+          result = await io.readStrawFileHeader(path);
+        } else if (path.toLowerCase().endsWith('.png')) {
+          result = await io.readStrawPng(path);
+        } else {
+          result = await io.readStrawFile(path);
+        }
+      } else {
         setState(() {
           _status = ReaderStatus.error;
           _errorMessage = '未提供有效的文件路径';
         });
-      }
-      return;
-    }
-
-    // 保存文件路径，用于后续流式解密
-    _filePath = filePath;
-
-    // 使用 CurrentCard Provider 加载文件
-    try {
-      // 使用 migrationCheckProvider 检查是否为旧版文件格式
-      // 通过 Provider 注入，允许在测试环境中覆写以避免 dart:io 文件操作
-      final isOldFormatCheck = ref.read(migrationCheckProvider);
-      final isOldFormat = await isOldFormatCheck(filePath);
-      if (isOldFormat) {
-        if (mounted) {
-          final shouldMigrate = await _showMigrationDialog();
-          if (!mounted) return;
-          if (shouldMigrate != true) {
-            if (mounted) context.go('/');
-          } else {
-            final l10n = AppLocalizations.of(context)!;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(l10n.legacyFileMigrationRequired)),
-            );
-            if (mounted) context.go('/');
-          }
-        }
         return;
       }
-
-      // 判断是否使用流式头部加载（.straw 大文件场景）
-      // 对 .straw 文件使用流式头部加载，避免将整个文件加载到内存
-      final extension = filePath.split('.').last.toLowerCase();
-      ParsedStrawFile? strawFile;
-      if (extension == 'straw') {
-        // .straw 文件：使用流式头部加载，避免将整个文件加载到内存
-        strawFile = await ref
-            .read(currentCardProvider.notifier)
-            .loadFileHeader(filePath);
-      } else {
-        // .png 文件：仍然全量加载（PNG 文件通常不会很大）
-        strawFile =
-            await ref.read(currentCardProvider.notifier).loadFile(filePath);
-      }
-
-      if (mounted) {
-        if (strawFile != null) {
-          setState(() {
-            _strawFile = strawFile;
-            _status = ReaderStatus.metaOnly;
-          });
-          _showDecryptDialog();
-        } else {
-          setState(() {
-            _status = ReaderStatus.error;
-            _errorMessage = '文件加载失败：文件内容为空';
-          });
-        }
-      }
-    } on Exception catch (e) {
-      if (mounted) {
-        setState(() {
-          _status = ReaderStatus.error;
-          _errorMessage = '文件加载异常：$e';
-        });
-      }
+      if (!_active) return;
+      _retryData = null;
+      setState(() {
+        _strawFile = result;
+        _status = ReaderStatus.metaOnly;
+      });
+      _showDecryptDialog();
+    } on LegacyCardFound catch (legacy) {
+      await _migrate(legacy.bytes, data?.$2 ?? path!);
+    } on Object {
+      if (!_active) return;
+      setState(() {
+        _status = ReaderStatus.error;
+        _errorMessage = AppLocalizations.of(context)!.cardReadFailed;
+      });
     }
   }
 
@@ -406,6 +275,12 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
   /// 流式解密时 [DecryptResult.decryptedFilePath] 非空，
   /// 文件已经写入临时目录，直接使用而无需再次写入。
   Future<void> _handleDecryptSuccess(DecryptResult result) async {
+    if (!mounted) {
+      if (result.decryptedFilePath != null) {
+        await TempFileManager.deleteTempFile(result.decryptedFilePath!);
+      }
+      return;
+    }
     final metadata = result.payloadMetadata;
 
     // 根据来源类型和原始后缀分类内容类型
@@ -445,6 +320,12 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
           return;
         }
       }
+      // 非文本内容已交给临时文件，不再持有整份明文。
+      displayResult = DecryptResult(
+        payloadMetadata: metadata,
+        payloadBytes: Uint8List(0),
+        decryptedFilePath: tempFilePath,
+      );
     } else if (result.decryptedFilePath != null) {
       // Path-based .straw files are decrypted to a temporary file even when
       // their payload is text. Read that file before handing the result to the
@@ -477,6 +358,8 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
         _tempFilePath = tempFilePath;
         _status = ReaderStatus.decrypted;
       });
+    } else if (tempFilePath != null) {
+      await TempFileManager.deleteTempFile(tempFilePath);
     }
   }
 
@@ -546,7 +429,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
   /// 保存文件到用户指定位置
   Future<void> _handleSaveFile() async {
     final result = _decryptResult;
-    if (result == null) return;
+    if (result == null || _saving) return;
 
     final metadata = result.payloadMetadata;
     final originalFileName = metadata.originalFileName;
@@ -562,53 +445,44 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
           originalExtension.isNotEmpty ? '$title.$originalExtension' : title;
     }
 
-    // 获取文件内容字节
-    Uint8List fileBytes;
-    if (_tempFilePath != null) {
-      final sourceFile = File(_tempFilePath!);
-      if (!await sourceFile.exists()) {
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('临时文件已丢失，请重新解密')));
-        }
-        return;
-      }
-      fileBytes = await sourceFile.readAsBytes();
-    } else if (result.payloadBytes.isNotEmpty) {
-      fileBytes = result.payloadBytes;
-    } else {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('无可保存的文件内容')));
-      }
+    final source = _tempFilePath;
+    if (source == null && result.payloadBytes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('临时文件已丢失，请重新解密')),
+      );
       return;
     }
-
-    // 使用 FileSelectionService 让用户选择保存位置
-    final fileSelectionService = ref.read(fileSelectionServiceProvider);
-    // 从扩展名推断 fileType 用于桌面端过滤器
+    final service = ref.read(fileSelectionServiceProvider);
     final ext = defaultFileName.lastIndexOf('.') > 0
         ? defaultFileName.substring(defaultFileName.lastIndexOf('.') + 1)
         : '';
-    final fileType = ext.isEmpty ? 'any' : ext;
-
-    final savedPath = await fileSelectionService.saveFileBytes(
-      fileName: defaultFileName,
-      bytes: fileBytes,
-      fileType: fileType,
-    );
-
-    if (savedPath != null && mounted) {
+    final type = ext.isEmpty ? 'any' : ext;
+    _saving = true;
+    try {
+      final saved = source != null
+          ? await service.saveFileFromPath(
+              sourcePath: source,
+              fileName: defaultFileName,
+              fileType: type,
+            )
+          : await service.saveFileBytes(
+              bytes: result.payloadBytes,
+              fileName: defaultFileName,
+              fileType: type,
+            );
+      if (saved == null || !mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('文件已保存至：$savedPath'),
-          duration: const Duration(seconds: 3),
-        ),
+        SnackBar(content: Text('文件已保存至：$saved')),
       );
-      // 保存成功后清理临时文件
-      _cleanupTempFile();
+      if (source == _tempFilePath) _cleanupTempFile();
+    } on Exception {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('保存失败，请检查剩余空间或重新解密')),
+        );
+      }
+    } finally {
+      _saving = false;
     }
   }
 
@@ -622,6 +496,8 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
   Widget _buildBody() {
     final tokens = NeumorphicTokens.ofContext(context);
     switch (_status) {
+      case ReaderStatus.migrating:
+        return const SizedBox.shrink();
       case ReaderStatus.loading:
         return Center(
           child: Column(

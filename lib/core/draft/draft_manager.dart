@@ -50,7 +50,7 @@ abstract class IDraftManager {
 ///
 /// 设计特点：
 /// - 使用私有变量 _draftContent 保存 Delta JSON 字符串
-/// - 不依赖任何持久化存储，符合 StrawHut "零持久化" 原则
+/// - 本管理器仅在内存中保存草稿，重启应用后无法恢复
 /// - 应用关闭后，变量随 Dart VM 销毁而自动清空
 ///
 /// 使用场景：

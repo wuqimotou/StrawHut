@@ -13,7 +13,7 @@ class EncryptResult {
     required this.originalPayloadSize,
   });
 
-  /// 加密后的分块列表
+  /// 内存模式的密文分块。交给 onChunk 写入时为空，实际块数见 totalChunks。
   final List<ChunkInfo> chunks;
 
   /// 分块大小（字节）

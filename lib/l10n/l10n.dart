@@ -6,7 +6,7 @@
 /// 使用工具：flutter gen-l10n（Flutter 内置国际化生成工具）
 ///
 /// 工作流程：
-/// 1. 编辑 lib/l10n/app_en.arb 和 lib/l10n/app_zh.arb 翻译文件
+/// 1. 编辑 lib/l10n/arb/ 下的 app_en.arb 和 app_zh.arb
 /// 2. 运行 flutter gen-l10n 生成 app_localizations.dart
 /// 3. 生成的文件位于 lib/l10n/generated/ 目录
 /// 4. 通过此文件统一导出，简化外部引用
@@ -15,7 +15,7 @@
 /// ```dart
 /// import 'package:strawhut/l10n/l10n.dart';
 /// // 在 Widget 中使用
-/// Text(AppLocalizations.of(context)!.appName)
+/// Text(AppLocalizations.of(context)!.appTitle)
 /// ```
 ///
 /// 注意事项：

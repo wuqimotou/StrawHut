@@ -8,6 +8,7 @@ import 'package:pointycastle/digests/sha256.dart';
 import 'package:pointycastle/macs/hmac.dart';
 import 'package:strawhut/core/crypto/crypto_constants.dart';
 import 'package:strawhut/core/crypto/crypto_models.dart';
+import 'package:strawhut/core/file_io/binary_header.dart';
 import 'package:strawhut/core/file_io/file_io_service.dart' show FileIOService;
 import 'package:strawhut/core/utils/cancellation_token.dart';
 import 'package:strawhut/data/models/straw_file.dart';
@@ -231,27 +232,7 @@ class IntegrityService implements IIntegrityService {
     // ========== 1. 构造头部字节（与 buildBinaryFileBytes 逻辑一致） ==========
     // Magic Bytes: "STRAWHUT" (8 bytes)
     final input = sha256.startChunkedConversion(outputSink)
-      ..add(STRAW_MAGIC_BYTES)
-      // Format Version Major (2 bytes uint16 LE)
-      ..add([BINARY_FORMAT_MAJOR & 0xFF, (BINARY_FORMAT_MAJOR >> 8) & 0xFF])
-      // Format Version Minor (2 bytes uint16 LE)
-      ..add([BINARY_FORMAT_MINOR & 0xFF, (BINARY_FORMAT_MINOR >> 8) & 0xFF]);
-
-    // JSON Header（strawFile 中的 integrity.hash 应为空字符串）
-    final headerJson = strawFile.assembleHeaderToJson();
-    final headerBytes = utf8.encode(headerJson);
-
-    // Header Size (4 bytes uint32 LE)
-    final headerSize = headerBytes.length;
-    input
-      ..add([
-        headerSize & 0xFF,
-        (headerSize >> 8) & 0xFF,
-        (headerSize >> 16) & 0xFF,
-        (headerSize >> 24) & 0xFF,
-      ])
-      // JSON Header bytes
-      ..add(headerBytes);
+      ..add(encodeBinaryHeader(strawFile));
 
     // ========== 2. 从文件中流式读取分块数据 ==========
     final file = File(filePath);
@@ -329,20 +310,7 @@ class IntegrityService implements IIntegrityService {
     final digestCollector = <Digest>[];
     final outputSink = _SimpleSink<Digest>(digestCollector);
     final input = sha256.startChunkedConversion(outputSink)
-      ..add(STRAW_MAGIC_BYTES)
-      ..add([BINARY_FORMAT_MAJOR & 0xFF, (BINARY_FORMAT_MAJOR >> 8) & 0xFF])
-      ..add([BINARY_FORMAT_MINOR & 0xFF, (BINARY_FORMAT_MINOR >> 8) & 0xFF]);
-
-    final headerBytes = utf8.encode(strawFile.assembleHeaderToJson());
-    final headerSize = headerBytes.length;
-    input
-      ..add([
-        headerSize & 0xFF,
-        (headerSize >> 8) & 0xFF,
-        (headerSize >> 16) & 0xFF,
-        (headerSize >> 24) & 0xFF,
-      ])
-      ..add(headerBytes);
+      ..add(encodeBinaryHeader(strawFile));
 
     for (var i = 0; i < chunks.length; i++) {
       cancellationToken?.throwIfCancelled();
@@ -401,38 +369,8 @@ class IntegrityService implements IIntegrityService {
     // 与 computeHashFromStrawFile 相同的覆盖范围，但使用 HMAC-SHA256
     final hmac = HMac.withDigest(SHA256Digest())..init(KeyParameter(hmacKey));
 
-    // ========== 1. 构造头部字节（与 buildBinaryFileBytes 逻辑一致） ==========
-    final magicBytesUint = Uint8List.fromList(STRAW_MAGIC_BYTES);
-    hmac.update(magicBytesUint, 0, magicBytesUint.length);
-
-    // Format Version Major + Minor
-    final majorBytes = [
-      BINARY_FORMAT_MAJOR & 0xFF,
-      (BINARY_FORMAT_MAJOR >> 8) & 0xFF,
-    ];
-    hmac.update(Uint8List.fromList(majorBytes), 0, 2);
-    final minorBytes = [
-      BINARY_FORMAT_MINOR & 0xFF,
-      (BINARY_FORMAT_MINOR >> 8) & 0xFF,
-    ];
-    hmac.update(Uint8List.fromList(minorBytes), 0, 2);
-
-    // JSON Header（strawFile 中的 integrity.hash 应为空字符串）
-    final headerJson = strawFile.assembleHeaderToJson();
-    final headerBytes = utf8.encode(headerJson);
-
-    // Header Size (4 bytes uint32 LE)
-    final headerSize = headerBytes.length;
-    final headerSizeBytes = Uint8List.fromList([
-      headerSize & 0xFF,
-      (headerSize >> 8) & 0xFF,
-      (headerSize >> 16) & 0xFF,
-      (headerSize >> 24) & 0xFF,
-    ]);
-    hmac
-      ..update(headerSizeBytes, 0, 4)
-      // JSON Header bytes
-      ..update(Uint8List.fromList(headerBytes), 0, headerBytes.length);
+    final header = encodeBinaryHeader(strawFile);
+    hmac.update(header, 0, header.length);
 
     // ========== 2. 从文件中流式读取分块数据 ==========
     final file = File(filePath);
@@ -504,40 +442,8 @@ class IntegrityService implements IIntegrityService {
 
     final hmac = HMac.withDigest(SHA256Digest())..init(KeyParameter(hmacKey));
 
-    final magicBytesUint = Uint8List.fromList(STRAW_MAGIC_BYTES);
-    hmac
-      ..update(magicBytesUint, 0, magicBytesUint.length)
-      ..update(
-        Uint8List.fromList([
-          BINARY_FORMAT_MAJOR & 0xFF,
-          (BINARY_FORMAT_MAJOR >> 8) & 0xFF,
-        ]),
-        0,
-        2,
-      )
-      ..update(
-        Uint8List.fromList([
-          BINARY_FORMAT_MINOR & 0xFF,
-          (BINARY_FORMAT_MINOR >> 8) & 0xFF,
-        ]),
-        0,
-        2,
-      );
-
-    final headerBytes = utf8.encode(strawFile.assembleHeaderToJson());
-    final headerSize = headerBytes.length;
-    hmac
-      ..update(
-        Uint8List.fromList([
-          headerSize & 0xFF,
-          (headerSize >> 8) & 0xFF,
-          (headerSize >> 16) & 0xFF,
-          (headerSize >> 24) & 0xFF,
-        ]),
-        0,
-        4,
-      )
-      ..update(Uint8List.fromList(headerBytes), 0, headerBytes.length);
+    final header = encodeBinaryHeader(strawFile);
+    hmac.update(header, 0, header.length);
 
     for (var i = 0; i < chunks.length; i++) {
       cancellationToken?.throwIfCancelled();
@@ -635,35 +541,7 @@ abstract class IntegritySink {
   /// 由 [IntegrityService.createIntegritySink] 在创建时调用，
   /// 调用方不应直接调用。
   void _updateHeaderInternal(StrawFile strawFileForHash) {
-    // Magic Bytes
-    updateHeader(STRAW_MAGIC_BYTES);
-
-    // Format Version Major (2 bytes uint16 LE)
-    updateHeader([
-      BINARY_FORMAT_MAJOR & 0xFF,
-      (BINARY_FORMAT_MAJOR >> 8) & 0xFF,
-    ]);
-
-    // Format Version Minor (2 bytes uint16 LE)
-    updateHeader([
-      BINARY_FORMAT_MINOR & 0xFF,
-      (BINARY_FORMAT_MINOR >> 8) & 0xFF,
-    ]);
-
-    // JSON Header（hash='' 版本）
-    final headerJson = strawFileForHash.assembleHeaderToJson();
-    final headerBytes = utf8.encode(headerJson);
-
-    // Header Size (4 bytes uint32 LE)
-    updateHeader([
-      headerBytes.length & 0xFF,
-      (headerBytes.length >> 8) & 0xFF,
-      (headerBytes.length >> 16) & 0xFF,
-      (headerBytes.length >> 24) & 0xFF,
-    ]);
-
-    // JSON Header bytes
-    updateHeader(headerBytes);
+    updateHeader(encodeBinaryHeader(strawFileForHash));
   }
 
   /// 更新文件头部字节（Magic + Version + HeaderSize + HeaderJson）

@@ -13,17 +13,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:media_scanner/media_scanner.dart';
 import 'package:strawhut/app/neumorphic_tokens.dart';
-import 'package:strawhut/core/crypto/crypto_constants.dart';
 import 'package:strawhut/core/crypto/crypto_models.dart';
+import 'package:strawhut/core/file_io/card_publisher.dart';
 import 'package:strawhut/core/utils/cancellation_token.dart';
-import 'package:strawhut/core/utils/cover_image_service.dart';
 import 'package:strawhut/core/utils/image_service.dart';
-import 'package:strawhut/core/utils/memory_utils.dart';
 import 'package:strawhut/data/models/card_meta.dart';
-import 'package:strawhut/data/models/format_version.dart';
-import 'package:strawhut/data/models/integrity_info.dart';
-import 'package:strawhut/data/models/straw_content.dart';
-import 'package:strawhut/data/models/straw_file.dart';
 import 'package:strawhut/l10n/l10n.dart';
 import 'package:strawhut/presentation/dialogs/passphrase_vault_dialog/add_passphrase_dialog.dart';
 import 'package:strawhut/presentation/dialogs/publish_dialog/widgets/export_options.dart';
@@ -56,17 +50,9 @@ import 'package:strawhut/presentation/widgets/neumorphic_icon.dart';
 /// 1. 选择内容来源（编辑器内容 / 上传文件）
 /// 2. 填写元信息并选择加密模式后点击"生成并加密"
 /// 3. 根据内容来源准备载荷数据和元数据
-/// 4. 根据加密模式生成/派生密钥
-/// 5. 调用 CryptoService.encrypt() 加密载荷
-/// 6. 从 EncryptResult 构建 StrawContent
-/// 7. 组装 StrawFile（格式版本 2.0.0）
-/// 8. 调用 IntegrityService.computeHash() 计算哈希
-/// 9. 展示生成的密钥或暗号分享提示
-/// 10. 用户选择是否导出 .key 文件
-/// 11. 使用 FileIOService 写入二进制 .straw 文件
-/// 12. 可选：构建二进制 .straw 字节嵌入 PNG 图片
-/// 13. 调用 CryptoService.clearSensitiveData() 清理敏感数据
-/// 14. 关闭对话框，提示发布成功
+/// 4. 根据加密模式生成或派生密钥
+/// 5. 使用 publishCard 保存主文件，路径输入采用分块写入
+/// 6. 单独报告密钥文件导出结果，展示密钥或暗号分享提示
 ///
 /// 组件结构：
 /// - [MetaForm]: 元信息表单（标题、发布者、描述、标签、匿名模式）
@@ -74,9 +60,11 @@ import 'package:strawhut/presentation/widgets/neumorphic_icon.dart';
 /// - [KeyDisplay]: 密钥展示（Base64 密钥、复制按钮、安全提示）
 /// - [ExportOptions]: 导出选项（是否导出 .key 文件）
 class PublishDialog extends ConsumerStatefulWidget {
-
   /// 创建发布对话框实例
-  const PublishDialog({super.key, this.initialMode});
+  const PublishDialog({super.key, this.initialMode}) : _mobile = false;
+  const PublishDialog._mobile({this.initialMode}) : _mobile = true;
+  final bool _mobile;
+
   /// 初始内容来源模式，用于从首页直接进入文件加密模式时锁定选项
   final ContentSourceMode? initialMode;
 
@@ -94,7 +82,7 @@ class PublishDialog extends ConsumerStatefulWidget {
       return Navigator.of(context).push(
         MaterialPageRoute<void>(
           fullscreenDialog: true,
-          builder: (context) => _PublishDialogMobile(initialMode: initialMode),
+          builder: (context) => PublishDialog._mobile(initialMode: initialMode),
         ),
       );
     }
@@ -128,6 +116,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
 
   /// 加载状态（加密进行中）
   bool _isLoading = false;
+  bool _committing = false;
 
   /// 取消中状态（用户点击取消后到加密实际停止期间）
   bool _isCancelling = false;
@@ -172,21 +161,15 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
       Navigator.pop(context);
       return;
     }
-    if (_isCancelling) return;
+    if (_isCancelling || _committing) return;
     setState(() {
       _isCancelling = true;
     });
     _cancellationToken?.cancel();
   }
 
-  /// 是否显示密钥（加密完成后）
-  bool _showKey = false;
-
-  /// 生成的 Base64 密钥字符串
-  String? _generatedKeyBase64;
-
-  /// 保存的文件路径
-  String? _savedFilePath;
+  /// 主文件落盘后才持有发布结果，密钥导出有独立状态。
+  PublishedCard? _published;
 
   /// 是否导出 .key 文件
   bool _exportKeyFile = false;
@@ -260,96 +243,47 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
     if (fileSizeBytes < 1024 * mb) {
       return _FileSizeWarning(
         level: _FileSizeWarningLevel.strongWarning,
-        message: '文件非常大（${_formatFileSize(fileSizeBytes)}），加密/解密将非常耗时，建议使用流式加密',
+        message: '文件非常大（${_formatFileSize(fileSizeBytes)}），请预留足够的磁盘空间和处理时间',
       );
     }
     return _FileSizeWarning(
       level: _FileSizeWarningLevel.severe,
-      message: '文件极大（${_formatFileSize(fileSizeBytes)}），可能占用大量内存和时间，是否继续？',
+      message: '文件极大（${_formatFileSize(fileSizeBytes)}），缓存和输出都需要磁盘空间。是否继续？',
     );
   }
 
   /// 选择文件
   Future<void> _pickFile() async {
-    final result = await FilePicker.pickFiles(
-      
-    );
-    if (result == null || result.files.isEmpty) return;
-
+    final result = await FilePicker.pickFiles(withData: false);
+    if (!mounted || result == null || result.files.isEmpty) return;
     final file = result.files.first;
-    final fileName = file.name;
+    await _acceptFile(file.name, file.path, file.bytes);
+  }
 
-    // 提取扩展名（不含点号）
-    final dotIndex = fileName.lastIndexOf('.');
-    final ext = dotIndex > 0 ? fileName.substring(dotIndex + 1) : '';
-
-    // 获取文件路径
-    final filePath = file.path;
-
-    // 获取文件大小
-    var fileSize = 0;
-    if (filePath != null) {
-      try {
-        fileSize = await File(filePath).length();
-      } on Exception catch (_) {
-        if (mounted) _showError('无法读取文件信息');
+  Future<void> _acceptFile(String name, String? path, Uint8List? bytes) async {
+    try {
+      if (path == null && bytes == null) {
+        _showError('无法读取文件，请先将文件保存到本地');
         return;
       }
-    } else if (file.bytes != null) {
-      fileSize = file.bytes!.length;
-    }
-
-    // 大文件：只保存路径，使用流式加密
-    // 小文件：读取字节到内存
-    Uint8List? fileBytes;
-    const largeFileThreshold = 10 * 1024 * 1024; // 10MB
-
-    if (fileSize > largeFileThreshold) {
-      // 大文件：不加载到内存，使用 filePath + encryptStream
-      if (filePath == null) {
-        if (mounted) _showError('无法获取文件路径');
-        return;
-      }
-      // fileBytes 保持 null，后续用 encryptStream
-    } else {
-      // 小文件：读取字节
-      if (file.bytes != null) {
-        fileBytes = file.bytes;
-      } else if (filePath != null) {
-        try {
-          fileBytes = await File(filePath).readAsBytes();
-        } on Exception catch (_) {
-          if (mounted) _showError('读取文件失败');
-          return;
-        }
-      }
-
-      if (fileBytes == null) {
-        if (mounted) _showError('无法读取文件内容');
-        return;
-      }
-      fileSize = fileBytes.length;
-    }
-
-    final info = PickedFileInfo(
-      fileName: fileName,
-      fileBytes: fileBytes,
-      fileSize: fileSize,
-      extension: ext,
-      filePath: filePath,
-    );
-
-    ref.read(pickedFileProvider.notifier).setFile(info);
-
-    // 自动填充标题：使用文件名（不含扩展名）
-    final titleFromFileName =
-        dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
-    _metaFormKey.currentState?.updateTitle(titleFromFileName);
-
-    // 检查文件大小警告
-    final warning = _getFileSizeWarning(fileSize);
-    if (warning != null && mounted) {
-      await _showFileSizeWarning(warning);
+      final size = path != null ? await File(path).length() : bytes!.length;
+      if (!mounted) return;
+      final dot = name.lastIndexOf('.');
+      ref.read(pickedFileProvider.notifier).setFile(
+            PickedFileInfo(
+              fileName: name,
+              fileSize: size,
+              extension: dot > 0 ? name.substring(dot + 1) : '',
+              filePath: path,
+              fileBytes: path == null ? bytes : null,
+            ),
+          );
+      _metaFormKey.currentState
+          ?.updateTitle(dot > 0 ? name.substring(0, dot) : name);
+      final warning = _getFileSizeWarning(size);
+      if (warning != null) await _showFileSizeWarning(warning);
+    } on Exception {
+      _showError('无法读取文件信息');
     }
   }
 
@@ -461,26 +395,14 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
         ),
       ),
     );
-    if (confirmed != true) {
+    if (mounted && confirmed != true) {
       ref.read(pickedFileProvider.notifier).clear();
     }
   }
 
-  /// 处理发布流程
-  ///
-  /// 完整的加密发布流程：
-  /// 1. 验证表单
-  /// 2. 根据内容来源准备载荷数据和元数据
-  /// 3. 根据加密模式生成/派生密钥
-  /// 4. 调用新加密接口 encrypt() 加密载荷
-  /// 5. 从 EncryptResult 构建 StrawContent
-  /// 6. 组装 StrawFile（格式版本 2.0.0）
-  /// 7. 计算哈希
-  /// 8. 构建二进制 .straw 数据并保存
-  /// 9. 可选导出 PNG
-  /// 10. 清理敏感数据
-  /// 11. 显示密钥
+  /// 两端共用校验、进度、取消和发布结果处理。
   Future<void> _handlePublish() async {
+    if (_isLoading) return;
     final l10n = AppLocalizations.of(context)!;
 
     // 步骤 1：验证表单
@@ -494,14 +416,14 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
       final strength = _passphraseInputKey.currentState!.strength;
       if (strength == PassphraseStrength.weak) {
         final confirmed = await _showWeakPassphraseWarning();
-        if (!confirmed) return;
+        if (!confirmed || !mounted) return;
       }
     }
 
     // PNG 格式强确认：原图发送提醒（不可点击外部关闭）
     if (_effectiveExportFormat == 'png') {
       final confirmed = await _showPngOriginalImageWarning();
-      if (!confirmed) return;
+      if (!confirmed || !mounted) return;
     }
 
     // 文件上传模式：验证已选文件
@@ -589,6 +511,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
             ),
           ),
         );
+        if (!mounted) return;
         if (shouldProceed != true) {
           setState(() {
             _isLoading = false;
@@ -597,358 +520,111 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
         }
       }
     }
-
-    // 切换到加载状态
-    final cancellationToken = CancellationToken();
-    _cancellationToken = cancellationToken;
+    if (!mounted) return;
+    final formState = _metaFormKey.currentState!;
+    final passphrase = _encryptionMode == 'negotiated'
+        ? _passphraseInputKey.currentState!.passphrase
+        : null;
+    final picked = _contentSourceMode == ContentSourceMode.fileUpload
+        ? ref.read(pickedFileProvider)
+        : null;
+    if (_contentSourceMode == ContentSourceMode.fileUpload && picked == null) {
+      return;
+    }
+    final payload = picked == null
+        ? const PayloadMetadata(
+            sourceType: SourceType.richText,
+            originalExtension: 'delta',
+          )
+        : PayloadMetadata(
+            sourceType: SourceType.rawFile,
+            originalExtension: picked.extension,
+            originalFileName: picked.fileName,
+          );
+    final meta = CardMeta(
+      publisherAlias:
+          formState.isAnonymous ? 'Anonymous' : formState.publisherAlias!,
+      publishDate:
+          '${DateTime.now().toUtc().toIso8601String().split('.').first}Z',
+      title: formState.title,
+      isAnonymous: formState.isAnonymous,
+      tags: formState.tags,
+      description: formState.description.isEmpty ? null : formState.description,
+    );
+    final token = CancellationToken();
+    _cancellationToken = token;
     setState(() {
       _isLoading = true;
       _isCancelling = false;
-      _encryptProgress = 0.0;
+      _lastProgressUpdateTime = null;
+      _encryptProgress = 0;
     });
-
     try {
-      // 获取服务实例
-      final cryptoService = ref.read(cryptoServiceProvider);
-      final integrityService = ref.read(integrityServiceProvider);
-      final fileIOService = ref.read(fileIOServiceProvider);
-      final fileSelectionService = ref.read(fileSelectionServiceProvider);
-
-      // 步骤 2：根据内容来源准备载荷数据和元数据
-      final Uint8List? payloadBytes;
-      final PayloadMetadata payloadMetadata;
-
-      if (_contentSourceMode == ContentSourceMode.fileUpload) {
-        final pickedFile = ref.read(pickedFileProvider)!;
-        if (pickedFile.useStreamEncryption) {
-          // 大文件：不使用内存加密，后续用 encryptStream
-          payloadBytes = null;
-        } else {
-          payloadBytes = pickedFile.fileBytes;
-        }
-        payloadMetadata = PayloadMetadata(
-          sourceType: SourceType.rawFile,
-          originalExtension: pickedFile.extension,
-          originalFileName: pickedFile.fileName,
-        );
-      } else {
-        final editorContent = ref.read(editorContentProvider);
-        payloadBytes = Uint8List.fromList(utf8.encode(editorContent));
-        payloadMetadata = const PayloadMetadata(
-          sourceType: SourceType.richText,
-          originalExtension: 'delta',
-        );
-      }
-
-      // 步骤 3：根据加密模式生成/派生密钥
-      final Uint8List keyBytes;
-      String? keyBase64;
-      String? saltBase64;
-      String? kdfAlgorithm;
-      int? kdfIterations;
-
-      if (_encryptionMode == 'negotiated') {
-        // 协商密钥模式：从暗号派生密钥
-        final passphrase = _passphraseInputKey.currentState!.passphrase;
-
-        // 生成 16 字节盐值
-        final salt = Uint8List(SALT_LENGTH_BYTES);
-        final secureRandom = Random.secure();
-        for (var i = 0; i < SALT_LENGTH_BYTES; i++) {
-          salt[i] = secureRandom.nextInt(256);
-        }
-
-        // 使用 PBKDF2 从暗号派生密钥
-        keyBytes = await cryptoService.deriveKeyFromPassphrase(
-          passphrase: passphrase,
-          salt: salt,
-        );
-
-        saltBase64 = base64Encode(salt);
-        kdfAlgorithm = KDF_ALGORITHM_PBKDF2;
-        kdfIterations = KDF_ITERATIONS;
-      } else {
-        // 随机密钥模式：系统生成随机密钥
-        final key = await cryptoService.generateKey();
-        keyBytes = key.bytes;
-        keyBase64 = key.base64;
-
-        // 为格式统一性也生成盐值，但 kdfAlgorithm/kdfIterations 为 null
-        final salt = Uint8List(SALT_LENGTH_BYTES);
-        final secureRandom = Random.secure();
-        for (var i = 0; i < SALT_LENGTH_BYTES; i++) {
-          salt[i] = secureRandom.nextInt(256);
-        }
-        saltBase64 = base64Encode(salt);
-      }
-
-      // 步骤 4：加密载荷
-      final EncryptResult encryptResult;
-      if (_contentSourceMode == ContentSourceMode.fileUpload) {
-        final pickedFile = ref.read(pickedFileProvider)!;
-        if (pickedFile.useStreamEncryption) {
-          // 大文件：使用流式加密
-          encryptResult = await cryptoService.encryptStream(
-            sourcePath: pickedFile.filePath!,
-            payloadMetadata: payloadMetadata,
-            key: keyBytes,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(current / total);
-              }
-            },
-          );
-        } else {
-          // 小文件：使用内存加密
-          encryptResult = await cryptoService.encrypt(
-            payloadBytes: payloadBytes!,
-            payloadMetadata: payloadMetadata,
-            key: keyBytes,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(current / total);
-              }
-            },
-          );
-        }
-      } else {
-        // 编辑器内容：使用内存加密
-        encryptResult = await cryptoService.encrypt(
-          payloadBytes: payloadBytes!,
-          payloadMetadata: payloadMetadata,
-          key: keyBytes,
-          cancellationToken: cancellationToken,
-          onProgress: (current, total) {
-            if (total > 0) {
-              _throttledSetProgress(current / total);
-            }
-          },
-        );
-      }
-
-      // 步骤 5：从 EncryptResult 构建 StrawContent
-      final strawContent = StrawContent(
-        encryptionAlgorithm: ENCRYPTION_ALGORITHM_AES_256_GCM,
-        chunkSize: encryptResult.chunkSize,
-        totalChunks: encryptResult.totalChunks,
-        originalPayloadSize: encryptResult.originalPayloadSize,
-        saltBase64: saltBase64,
-        kdfAlgorithm: kdfAlgorithm,
-        kdfIterations: kdfIterations,
-      );
-
-      // 步骤 6：组装元数据
-      final now = DateTime.now().toUtc();
-      final formState = _metaFormKey.currentState!;
-      final isAnonymous = formState.isAnonymous;
-      final publisherAlias =
-          isAnonymous ? 'Anonymous' : formState.publisherAlias!;
-
-      final meta = CardMeta(
-        publisherAlias: publisherAlias,
-        publishDate: '${now.toIso8601String().split('.').first}Z',
-        title: formState.title,
-        isAnonymous: isAnonymous,
-        tags: formState.tags,
-        description:
-            formState.description.isEmpty ? null : formState.description,
-      );
-
-      // 步骤 7：组装 StrawFile（格式版本 2.1.0，先用空哈希占位）
-      // v2.1 启用容器认证：GCM 绑定 AAD + 外层 HMAC-SHA256
-      final strawFileForHash = StrawFile(
-        formatVersion: const FormatVersion(2, 1, 0),
+      final result = await publishCard(
+        crypto: ref.read(cryptoServiceProvider),
+        integrity: ref.read(integrityServiceProvider),
+        io: ref.read(fileIOServiceProvider),
+        files: ref.read(fileSelectionServiceProvider),
         meta: meta,
-        content: strawContent,
-        integrity: const IntegrityInfo(hash: '', hashAlgorithm: 'HMAC-SHA256'),
+        payload: payload,
+        token: token,
+        progress: _throttledSetProgress,
+        onCommitting: () {
+          if (mounted) setState(() => _committing = true);
+        },
+        sourcePath: picked?.filePath,
+        bytes: picked == null
+            ? utf8.encode(ref.read(editorContentProvider))
+            : (picked.filePath == null ? picked.fileBytes : null),
+        passphrase: passphrase,
+        png: _effectiveExportFormat == 'png',
+        cover: _customCoverBytes,
+        exportKey: _exportKeyFile,
       );
-
-      // 步骤 8：构建二进制 .straw 数据并同步计算 HMAC-SHA256 完整性哈希
-      // 通过 IntegritySink 边构造边算，消除一次完整 bytes 遍历和一次 buildBinaryFileBytes 调用
-      // HMAC 密钥从加密密钥派生，防止攻击者重算哈希绕过完整性校验
-      final hmacKey = cryptoService.deriveHmacKey(keyBytes);
-      final integritySink = integrityService.createIntegritySink(
-        strawFileForHash: strawFileForHash,
-        hmacKey: hmacKey,
-      );
-      MemoryUtils.wipeBytes(hmacKey);
-
-      final binaryResult = fileIOService.buildBinaryFileBytesWithIntegrity(
-        strawFileForHash: strawFileForHash,
-        chunks: encryptResult.chunks,
-        integritySink: integritySink,
-      );
-      final strawBinaryData = binaryResult.bytes;
-
-      String savePath;
-      if (_effectiveExportFormat == 'png') {
-        // PNG 导出：将二进制 .straw 数据嵌入封面图
-        final pngBytes = await CoverImageService.createStrawPng(
-          strawBinaryData: strawBinaryData,
-          title: meta.title,
-          publisherAlias: publisherAlias,
-          publishDate: meta.publishDate,
-          tags: meta.tags,
-          description: meta.description,
-          isAnonymous: isAnonymous,
-          customImageBytes: _customCoverBytes,
-        );
-
-        final pngSavePath = await fileSelectionService.saveFileBytes(
-          fileName: '${meta.title}.png',
-          bytes: pngBytes,
-          fileType: 'png',
-        );
-
-        if (pngSavePath == null) {
-          cryptoService.clearSensitiveData();
-          setState(() {
-            _isLoading = false;
-            _encryptProgress = 0.0;
-          });
-          return;
-        }
-
-        // Notify MediaStore on Android so the image appears in gallery
-        if (defaultTargetPlatform == TargetPlatform.android) {
-          await _notifyMediaStore(pngSavePath);
-        }
-
-        savePath = pngSavePath;
-      } else {
-        // .straw 导出：直接保存二进制文件
-        final strawSavePath = await fileSelectionService.saveFileBytes(
-          fileName: '${meta.title}.straw',
-          bytes: strawBinaryData,
-          fileType: 'straw',
-        );
-
-        if (strawSavePath == null) {
-          cryptoService.clearSensitiveData();
-          setState(() {
-            _isLoading = false;
-            _encryptProgress = 0.0;
-          });
-          return;
-        }
-
-        savePath = strawSavePath;
-      }
-
-      // 步骤 11：如果勾选了导出选项，则导出 .key 文件（仅随机密钥模式）
-      if (_exportKeyFile && _encryptionMode == 'random') {
-        debugPrint('导出 Key 文件选项已勾选，准备弹出保存对话框');
-        final keyPath = await fileSelectionService.saveFile(
-          fileName: '${meta.title}.key',
-          content: jsonEncode(
-            _buildKeyFile(keyBase64: keyBase64!, cardTitle: meta.title),
-          ),
-          fileType: 'key',
-        );
-        debugPrint('Key 文件保存路径: ${keyPath ?? "用户取消"}');
-
-        if (keyPath != null) {
-          try {
-            debugPrint('Key 文件写入成功: $keyPath');
-          } on Exception catch (e) {
-            debugPrint('Key 文件写入失败: $e');
-            _showError('密钥文件写入失败：$e');
-          }
-        }
-      }
-
-      // 步骤 12：清理敏感数据
-      cryptoService.clearSensitiveData();
-
-      // 步骤 13：编辑器模式下清空编辑器内容
-      if (_contentSourceMode == ContentSourceMode.editor && mounted) {
+      if (result == null || !mounted) return;
+      if (picked == null) {
         ref.read(editorContentProvider.notifier).clear();
-      }
-
-      // 文件上传模式下清空已选文件
-      if (_contentSourceMode == ContentSourceMode.fileUpload && mounted) {
+      } else {
         ref.read(pickedFileProvider.notifier).clear();
       }
-
-      // 协商密钥模式：保存暗号引用（在清空之前）
-      final negotiatedPassphrase = _encryptionMode == 'negotiated'
-          ? _passphraseInputKey.currentState?.passphrase
-          : null;
-
-      // 协商密钥模式：清空暗号输入
-      if (_encryptionMode == 'negotiated') {
-        _passphraseInputKey.currentState?.clear();
+      _passphraseInputKey.currentState?.clear();
+      setState(() => _published = result);
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          _effectiveExportFormat == 'png') {
+        await _notifyMediaStore(result.path);
       }
-
-      // 步骤 14：切换到密钥显示状态
-      setState(() {
-        _isLoading = false;
-        _encryptProgress = 0.0;
-        _showKey = true;
-        _generatedKeyBase64 = keyBase64;
-        _savedFilePath = savePath;
-      });
-
-      // 协商密钥模式发布成功后，提示保存暗号到保险库
-      if (negotiatedPassphrase != null &&
-          negotiatedPassphrase.isNotEmpty &&
-          mounted) {
-        final vaultService = ref.read(passphraseVaultServiceProvider);
-        final alreadySaved = await vaultService.containsPassphrase(
-          negotiatedPassphrase,
-        );
-        if (!alreadySaved && mounted) {
-          final shouldSave = await _showSavePassphrasePrompt();
-          if ((shouldSave ?? false) && mounted) {
-            final saved = await AddPassphraseDialog.show(
-              context,
-              initialPassphrase: negotiatedPassphrase,
-            );
-            if (saved ?? false) {
-              ref.invalidate(passphraseEntriesProvider);
-            }
+      if (!mounted) return;
+      _showSuccess(l10n.publishSavedToPath(result.path));
+    } on OperationCancelledException {
+      return;
+    } on Exception catch (e) {
+      _showError(l10n.publishFailed(e.toString()));
+      return;
+    } finally {
+      _cancellationToken = null;
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isCancelling = false;
+          _committing = false;
+          _encryptProgress = 0;
+        });
+      }
+    }
+    if (mounted && passphrase != null && passphrase.isNotEmpty) {
+      final vault = ref.read(passphraseVaultServiceProvider);
+      if (!await vault.containsPassphrase(passphrase) && mounted) {
+        final shouldSave = await _showSavePassphrasePrompt();
+        if ((shouldSave ?? false) && mounted) {
+          final saved = await AddPassphraseDialog.show(
+            context,
+            initialPassphrase: passphrase,
+          );
+          if ((saved ?? false) && mounted) {
+            ref.invalidate(passphraseEntriesProvider);
           }
         }
       }
-
-      // 步骤 15：显示成功提示
-      if (defaultTargetPlatform == TargetPlatform.android) {
-        // On Android, show localized save location message
-        String saveMessage;
-        if (_effectiveExportFormat == 'png') {
-          saveMessage = l10n.pngSavedToPhotos;
-        } else {
-          saveMessage = l10n.strawSavedToDownloads;
-        }
-        if (_exportKeyFile && _encryptionMode == 'random') {
-          saveMessage = '$saveMessage\n${l10n.keySavedToDownloads}';
-        }
-        _showSuccess(saveMessage);
-      } else {
-        _showSuccess(l10n.publishSavedToPath(savePath));
-      }
-    } on OperationCancelledException {
-      // 用户取消加密，不显示错误，静默恢复初始状态
-      if (identical(_cancellationToken, cancellationToken)) {
-        _cancellationToken = null;
-      }
-      setState(() {
-        _isLoading = false;
-        _isCancelling = false;
-        _encryptProgress = 0.0;
-      });
-    } on Exception catch (e) {
-      if (identical(_cancellationToken, cancellationToken)) {
-        _cancellationToken = null;
-      }
-      _showError(l10n.publishFailed(e.toString()));
-      setState(() {
-        _isLoading = false;
-        _isCancelling = false;
-        _encryptProgress = 0.0;
-      });
     }
   }
 
@@ -1075,7 +751,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
 
   /// 显示 PNG 原图发送强确认对话框
   ///
-  /// PNG 知识卡片将加密数据嵌入图像像素，必须以原图方式发送。
+  /// PNG 知识卡片将容器写入 tEXt 元数据，请发送原始文件。
   /// 在用户点击发布按钮后、实际加密前进行强确认（不可点击外部关闭）。
   ///
   /// 返回：true 表示用户确认了解并继续发布，false 表示返回
@@ -1280,47 +956,6 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
     }
   }
 
-  /// 构建 .key 文件的 JSON 结构
-  ///
-  /// 参数：
-  /// - [keyBase64]: Base64 编码的密钥
-  /// - [cardTitle]: 关联的卡片标题
-  ///
-  /// 返回：可序列化为 .key 文件的 JSON Map
-  Map<String, dynamic> _buildKeyFile({
-    required String keyBase64,
-    required String cardTitle,
-  }) {
-    final now = DateTime.now().toUtc();
-    final timestamp = '${now.toIso8601String().split('.').first}Z';
-    final keyId = 'k_${now.millisecondsSinceEpoch}_${_generateRandomHex(4)}';
-
-    return {
-      'format_version': '1.0.0',
-      'key_metadata': {
-        'key_id': keyId,
-        'created_at': timestamp,
-        'associated_card_title': cardTitle,
-        'key_algorithm': 'AES-256-GCM',
-        'key_length_bits': 256,
-      },
-      'key_data': {'key_base64': keyBase64, 'encoding': 'base64'},
-      'integrity': {'hash': '', 'hash_algorithm': 'SHA-256'},
-    };
-  }
-
-  /// 生成指定长度的随机十六进制字符串
-  ///
-  /// 参数：[length] - 生成的字节数（每个字节转换为 2 位十六进制）
-  /// 返回：随机十六进制字符串
-  String _generateRandomHex(int length) {
-    final random = Random.secure();
-    return List.generate(
-      length,
-      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
-  }
-
   /// Notify Android MediaStore to scan the newly saved file so it appears in
   /// the gallery.
   ///
@@ -1405,12 +1040,21 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_isLoading,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _isLoading) _handleCancel();
+      },
+      child: widget._mobile ? _buildMobile(context) : _buildDesktop(context),
+    );
+  }
+
+  Widget _buildDesktop(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final tokens = NeumorphicTokens.ofContext(context);
 
     // 如果已发布成功，显示密钥展示界面
-    if (_showKey &&
-        (_generatedKeyBase64 != null || _encryptionMode == 'negotiated')) {
+    if (_published != null) {
       return _buildKeyDisplayDialog();
     }
 
@@ -1452,7 +1096,12 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
                 ],
               ),
               SizedBox(height: tokens.spaceMd),
-              Flexible(child: _buildFormContent(l10n)),
+              Flexible(
+                child: AbsorbPointer(
+                  absorbing: _isLoading,
+                  child: _buildFormContent(l10n),
+                ),
+              ),
               SizedBox(height: tokens.spaceMd),
               // 操作按钮
               Row(
@@ -1460,7 +1109,8 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
                 children: [
                   NeumorphicButton(
                     label: l10n.cancel,
-                    onPressed: _isCancelling ? null : _handleCancel,
+                    onPressed:
+                        (_isCancelling || _committing) ? null : _handleCancel,
                   ),
                   const SizedBox(width: 12),
                   NeumorphicButton(
@@ -1862,9 +1512,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(tokens.radiusSmall),
           border: Border.all(
-            color: _isDragging
-                ? tokens.inkSecondary
-                : tokens.divider,
+            color: _isDragging ? tokens.inkSecondary : tokens.divider,
             width: _isDragging ? 1.5 : 1,
           ),
         ),
@@ -1887,9 +1535,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
                 _isDragging ? '释放以添加文件' : '点击选择文件 或 拖拽文件到此处',
                 style: TextStyle(
                   fontSize: 14,
-                  color: _isDragging
-                      ? tokens.inkPrimary
-                      : tokens.textSecondary,
+                  color: _isDragging ? tokens.inkPrimary : tokens.textSecondary,
                 ),
               ),
               const SizedBox(height: 4),
@@ -1915,51 +1561,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
           setState(() => _isDragging = false);
           if (details.files.isNotEmpty) {
             final droppedFile = details.files.first;
-            try {
-              final fileName = droppedFile.name;
-
-              // 提取扩展名（不含点号）
-              final dotIndex = fileName.lastIndexOf('.');
-              final ext = dotIndex > 0 ? fileName.substring(dotIndex + 1) : '';
-
-              final filePath = droppedFile.path;
-              final fileSize = await File(filePath).length();
-
-              // 大文件：只保存路径，使用流式加密
-              Uint8List? fileBytes;
-              const largeFileThreshold = 10 * 1024 * 1024; // 10MB
-
-              if (fileSize > largeFileThreshold) {
-                // 大文件：不加载到内存，使用 filePath + encryptStream
-              } else {
-                fileBytes = await File(filePath).readAsBytes();
-              }
-
-              final info = PickedFileInfo(
-                fileName: fileName,
-                fileBytes: fileBytes,
-                fileSize: fileSize,
-                extension: ext,
-                filePath: filePath,
-              );
-
-              ref.read(pickedFileProvider.notifier).setFile(info);
-
-              // 自动填充标题：使用文件名（不含扩展名）
-              final titleFromFileName =
-                  dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
-              _metaFormKey.currentState?.updateTitle(titleFromFileName);
-
-              // 检查文件大小警告
-              final warning = _getFileSizeWarning(fileSize);
-              if (warning != null && mounted) {
-                await _showFileSizeWarning(warning);
-              }
-            } on Exception catch (_) {
-              if (mounted) {
-                _showError('读取拖放文件失败');
-              }
-            }
+            await _acceptFile(droppedFile.name, droppedFile.path, null);
           }
         },
         child: filePickerArea,
@@ -2034,15 +1636,42 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
     }
   }
 
-  /// 构建密钥显示对话框
-  ///
-  /// 在发布成功后展示生成的密钥，并提供导出选项。
-  /// 使用 KeyDisplay 和 ExportOptions 子组件。
-  /// 协商密钥模式下显示暗号分享提示而非 KeyDisplay。
+  Widget _buildPublicationResult() {
+    final result = _published!;
+    final l10n = AppLocalizations.of(context)!;
+    final tokens = NeumorphicTokens.ofContext(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          l10n.filePathLabel,
+          style: TextStyle(color: tokens.textSecondary, fontSize: 13),
+        ),
+        Text(
+          result.path,
+          style: TextStyle(fontSize: 12, color: tokens.textHint),
+        ),
+        SizedBox(height: tokens.spaceMd),
+        if (result.keyExport == KeyExport.saved)
+          Text(l10n.keyExportSaved)
+        else if (result.keyExport == KeyExport.cancelled)
+          Text(l10n.keyExportCancelled)
+        else if (result.keyExport == KeyExport.failed)
+          Text(l10n.keyExportFailed, style: TextStyle(color: tokens.error)),
+        PublishSecurityNotices(
+          exportFormat: _effectiveExportFormat,
+          isNegotiated: result.keyBase64 == null,
+          keyBase64: result.keyBase64,
+        ),
+      ],
+    );
+  }
+
+  /// 桌面端的发布结果对话框。
   Widget _buildKeyDisplayDialog() {
     final l10n = AppLocalizations.of(context)!;
     final tokens = NeumorphicTokens.ofContext(context);
-    final isNegotiated = _encryptionMode == 'negotiated';
 
     return Dialog(
       backgroundColor: tokens.surface,
@@ -2096,27 +1725,7 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
                       ),
                       SizedBox(height: tokens.spaceMd),
 
-                      // 文件路径信息
-                      Text(
-                        l10n.filePathLabel,
-                        style: TextStyle(
-                          color: tokens.textSecondary,
-                          fontSize: 13,
-                        ),
-                      ),
-                      Text(
-                        _savedFilePath ?? l10n.unknownValue,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: tokens.textHint,
-                        ),
-                      ),
-                      SizedBox(height: tokens.spaceMd),
-                      PublishSecurityNotices(
-                        exportFormat: _effectiveExportFormat,
-                        isNegotiated: isNegotiated,
-                        keyBase64: _generatedKeyBase64,
-                      ),
+                      _buildPublicationResult(),
                     ],
                   ),
                 ),
@@ -2144,114 +1753,12 @@ class _PublishDialogState extends ConsumerState<PublishDialog> {
       ),
     );
   }
-}
 
-/// Mobile full-screen version of the Publish Dialog for Android.
-///
-/// Uses a Scaffold with AppBar instead of AlertDialog, providing:
-/// - Full-screen layout suitable for narrow mobile screens
-/// - Scrollable form content
-/// - Keyboard-aware layout via MediaQuery.viewInsets
-/// - Minimum 48dp touch targets
-class _PublishDialogMobile extends ConsumerStatefulWidget {
-  const _PublishDialogMobile({this.initialMode});
-  final ContentSourceMode? initialMode;
-
-  @override
-  ConsumerState<_PublishDialogMobile> createState() =>
-      _PublishDialogMobileState();
-}
-
-class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
-  final _metaFormKey = GlobalKey<MetaFormState>();
-  final _passphraseInputKey = GlobalKey<PassphraseInputState>();
-
-  bool _isLoading = false;
-  bool _isCancelling = false;
-  CancellationToken? _cancellationToken;
-  double _encryptProgress = 0;
-
-  /// 进度回调 throttle：上一次 setState 时间，避免每块都触发 UI 重绘
-  DateTime? _lastProgressUpdateTime;
-
-  /// 节流式更新进度：每 100ms 或进度到达 1.0 时刷新 UI
-  void _throttledSetProgress(double progress) {
-    if (!mounted) return;
-    final now = DateTime.now();
-    final shouldUpdate = _lastProgressUpdateTime == null ||
-        now.difference(_lastProgressUpdateTime!) >=
-            const Duration(milliseconds: 100) ||
-        progress >= 1.0;
-    if (shouldUpdate) {
-      _lastProgressUpdateTime = now;
-      setState(() {
-        _encryptProgress = progress;
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _cancellationToken?.cancel();
-    super.dispose();
-  }
-
-  /// 处理取消操作
-  ///
-  /// 非加载状态：关闭对话框。
-  /// 加载状态：触发取消令牌，停止后续分块加密。
-  void _handleCancel() {
-    if (!_isLoading) {
-      Navigator.pop(context);
-      return;
-    }
-    if (_isCancelling) return;
-    setState(() {
-      _isCancelling = true;
-    });
-    _cancellationToken?.cancel();
-  }
-
-  bool _showKey = false;
-  String? _generatedKeyBase64;
-  String? _savedFilePath;
-  bool _exportKeyFile = false;
-
-  /// 内容来源模式
-  late ContentSourceMode _contentSourceMode;
-
-  /// 是否锁定内容来源模式
-  bool get _isContentSourceLocked => widget.initialMode != null;
-
-  String _exportFormat = 'straw';
-
-  /// 文件加密模式下只能选 .straw
-  String get _effectiveExportFormat {
-    if (_contentSourceMode == ContentSourceMode.fileUpload) {
-      return 'straw';
-    }
-    return _exportFormat;
-  }
-
-  Uint8List? _customCoverBytes;
-  String _encryptionMode = 'random';
-
-  @override
-  void initState() {
-    super.initState();
-    _contentSourceMode = widget.initialMode ?? ContentSourceMode.editor;
-    if (widget.initialMode == ContentSourceMode.fileUpload) {
-      _exportFormat = 'straw';
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildMobile(BuildContext context) {
     final tokens = NeumorphicTokens.ofContext(context);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    if (_showKey &&
-        (_generatedKeyBase64 != null || _encryptionMode == 'negotiated')) {
+    if (_published != null) {
       return _buildKeyDisplayScreen();
     }
 
@@ -2269,7 +1776,7 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
         leading: NeumorphicIconButton(
           icon: StrawIcons.close,
           size: 40,
-          onPressed: _isCancelling ? null : _handleCancel,
+          onPressed: (_isCancelling || _committing) ? null : _handleCancel,
           tooltip: '取消',
         ),
       ),
@@ -2284,7 +1791,10 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
                 top: tokens.spaceMd,
                 bottom: tokens.spaceMd,
               ),
-              child: _buildMobileFormContent(),
+              child: AbsorbPointer(
+                absorbing: _isLoading,
+                child: _buildMobileFormContent(),
+              ),
             ),
           ),
           // Fixed bottom action bar
@@ -2319,7 +1829,9 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
                           const SizedBox(width: 12),
                           NeumorphicButton(
                             label: '取消',
-                            onPressed: _isCancelling ? null : _handleCancel,
+                            onPressed: (_isCancelling || _committing)
+                                ? null
+                                : _handleCancel,
                           ),
                         ],
                       )
@@ -2328,7 +1840,7 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
                         style: NeumorphicButtonStyle.primary,
                         icon: StrawIcons.publish,
                         expanded: true,
-                        onPressed: _handleMobilePublish,
+                        onPressed: _handlePublish,
                       ),
               ),
             ),
@@ -2336,263 +1848,6 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
         ],
       ),
     );
-  }
-
-  /// 格式化文件大小为人类可读字符串
-  String _formatFileSize(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-  }
-
-  /// 获取文件大小警告级别
-  _FileSizeWarning? _getFileSizeWarning(int fileSizeBytes) {
-    const mb = 1024 * 1024;
-    if (fileSizeBytes < 10 * mb) return null;
-    if (fileSizeBytes < 50 * mb) {
-      return _FileSizeWarning(
-        level: _FileSizeWarningLevel.hint,
-        message: '文件较大（${_formatFileSize(fileSizeBytes)}），加密/解密可能需要较长时间',
-      );
-    }
-    if (fileSizeBytes < 200 * mb) {
-      return _FileSizeWarning(
-        level: _FileSizeWarningLevel.warning,
-        message: '文件较大（${_formatFileSize(fileSizeBytes)}），加密/解密耗时较长，请耐心等待',
-      );
-    }
-    if (fileSizeBytes < 1024 * mb) {
-      return _FileSizeWarning(
-        level: _FileSizeWarningLevel.strongWarning,
-        message: '文件非常大（${_formatFileSize(fileSizeBytes)}），加密/解密将非常耗时，建议使用流式加密',
-      );
-    }
-    return _FileSizeWarning(
-      level: _FileSizeWarningLevel.severe,
-      message: '文件极大（${_formatFileSize(fileSizeBytes)}），可能占用大量内存和时间，是否继续？',
-    );
-  }
-
-  /// 选择文件
-  Future<void> _pickFile() async {
-    // 先不用 withData 获取文件信息（路径和大小）
-    final result = await FilePicker.pickFiles(
-      
-    );
-    if (result == null || result.files.isEmpty) return;
-
-    final file = result.files.first;
-    final fileName = file.name;
-
-    // 提取扩展名（不含点号）
-    final dotIndex = fileName.lastIndexOf('.');
-    final ext = dotIndex > 0 ? fileName.substring(dotIndex + 1) : '';
-
-    // 获取文件路径
-    var filePath = file.path;
-
-    // 获取文件大小
-    var fileSize = 0;
-    if (filePath != null) {
-      try {
-        fileSize = await File(filePath).length();
-      } on Exception catch (_) {
-        // 路径不可访问，尝试其他方式
-      }
-    }
-
-    // 如果路径不可用或大小未知，重新用 withData 选择
-    // （安卓端某些 content:// URI 无法直接获取大小和路径）
-    if (filePath == null || fileSize == 0) {
-      // 回退：重新选择文件，这次 withData: true
-      final resultWithData = await FilePicker.pickFiles(
-        withData: true,
-      );
-      if (resultWithData == null || resultWithData.files.isEmpty) return;
-
-      final fileWithData = resultWithData.files.first;
-      final fileBytes = fileWithData.bytes;
-      if (fileBytes == null) {
-        if (mounted) _showMobileError('无法读取文件内容');
-        return;
-      }
-
-      filePath = fileWithData.path;
-      fileSize = fileBytes.length;
-
-      final info = PickedFileInfo(
-        fileName: fileWithData.name,
-        fileBytes: fileBytes,
-        fileSize: fileSize,
-        extension: ext,
-        filePath: filePath,
-      );
-
-      ref.read(pickedFileProvider.notifier).setFile(info);
-
-      final titleFromFileName =
-          dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
-      _metaFormKey.currentState?.updateTitle(titleFromFileName);
-
-      final warning = _getFileSizeWarning(fileSize);
-      if (warning != null && mounted) {
-        await _showMobileFileSizeWarning(warning);
-      }
-      return;
-    }
-
-    // 大文件：只保存路径
-    const largeFileThreshold = 10 * 1024 * 1024; // 10MB
-    Uint8List? fileBytes;
-
-    if (fileSize > largeFileThreshold) {
-      // 大文件：不加载字节，使用 encryptStream
-    } else {
-      // 小文件：读取字节
-      try {
-        fileBytes = await File(filePath).readAsBytes();
-      } on Exception catch (_) {
-        if (mounted) _showMobileError('读取文件失败');
-        return;
-      }
-    }
-
-    final info = PickedFileInfo(
-      fileName: fileName,
-      fileBytes: fileBytes,
-      fileSize: fileSize,
-      extension: ext,
-      filePath: filePath,
-    );
-
-    ref.read(pickedFileProvider.notifier).setFile(info);
-
-    // 自动填充标题
-    final titleFromFileName =
-        dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
-    _metaFormKey.currentState?.updateTitle(titleFromFileName);
-
-    // 检查文件大小警告
-    final warning = _getFileSizeWarning(fileSize);
-    if (warning != null && mounted) {
-      await _showMobileFileSizeWarning(warning);
-    }
-  }
-
-  /// 显示移动端文件大小警告
-  Future<void> _showMobileFileSizeWarning(_FileSizeWarning warning) async {
-    final tokens = NeumorphicTokens.ofContext(context);
-    final colors = {
-      _FileSizeWarningLevel.hint: tokens.inkSecondary,
-      _FileSizeWarningLevel.warning: tokens.warning,
-      _FileSizeWarningLevel.strongWarning: tokens.warning,
-      _FileSizeWarningLevel.severe: tokens.error,
-    };
-    final icons = {
-      _FileSizeWarningLevel.hint: StrawIcons.info,
-      _FileSizeWarningLevel.warning: StrawIcons.warning,
-      _FileSizeWarningLevel.strongWarning: StrawIcons.error,
-      _FileSizeWarningLevel.severe: StrawIcons.error,
-    };
-
-    final color = colors[warning.level]!;
-    final icon = icons[warning.level]!;
-
-    // 根据级别设置不同的标题和按钮文字
-    String title;
-    String cancelText;
-    switch (warning.level) {
-      case _FileSizeWarningLevel.hint:
-        title = '文件较大';
-        cancelText = '知道了';
-      case _FileSizeWarningLevel.warning:
-        title = '文件很大';
-        cancelText = '返回';
-      case _FileSizeWarningLevel.strongWarning:
-        title = '文件超大';
-        cancelText = '取消选择';
-      case _FileSizeWarningLevel.severe:
-        title = '文件极大';
-        cancelText = '取消选择';
-    }
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => Dialog(
-        backgroundColor: tokens.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    NeumorphicIcon(icon, size: 22, color: color),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        title,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceMd),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    NeumorphicIcon(icon, size: 20, color: color),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        warning.message,
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: tokens.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceLg),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    NeumorphicButton(
-                      label: cancelText,
-                      onPressed: () => Navigator.pop(context, false),
-                    ),
-                    const SizedBox(width: 12),
-                    NeumorphicButton(
-                      label: '继续',
-                      style: NeumorphicButtonStyle.primary,
-                      onPressed: () => Navigator.pop(context, true),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    if (confirmed != true) {
-      ref.read(pickedFileProvider.notifier).clear();
-    }
   }
 
   Widget _buildMobileFormContent() {
@@ -2831,7 +2086,7 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
               ChoiceChip(
                 label: const Text('上传自定义图片'),
                 selected: _customCoverBytes != null,
-                onSelected: (_) => _pickMobileCoverImage(),
+                onSelected: (_) => _pickCoverImage(),
                 backgroundColor: tokens.surface,
                 side: BorderSide(color: tokens.surfaceAlt),
                 labelStyle: TextStyle(color: tokens.textPrimary),
@@ -3019,898 +2274,9 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
     );
   }
 
-  Future<void> _handleMobilePublish() async {
-    final l10n = AppLocalizations.of(context)!;
-
-    // Step 1: Validate form
-    if (!_metaFormKey.currentState!.validate()) return;
-
-    if (_encryptionMode == 'negotiated') {
-      if (!_passphraseInputKey.currentState!.validate()) return;
-
-      final strength = _passphraseInputKey.currentState!.strength;
-      if (strength == PassphraseStrength.weak) {
-        final confirmed = await _showWeakPassphraseWarning();
-        if (!confirmed) return;
-      }
-    }
-
-    // PNG 格式强确认：原图发送提醒（不可点击外部关闭）
-    if (_effectiveExportFormat == 'png') {
-      final confirmed = await _showPngOriginalImageWarning();
-      if (!confirmed) return;
-    }
-
-    // 文件上传模式：验证已选文件
-    if (_contentSourceMode == ContentSourceMode.fileUpload) {
-      final pickedFile = ref.read(pickedFileProvider);
-      if (pickedFile == null) {
-        _showMobileError('请先选择要加密的文件');
-        return;
-      }
-    }
-
-    // 编辑器模式：检查内容是否为空
-    if (_contentSourceMode == ContentSourceMode.editor) {
-      final editorContent = ref.read(editorContentProvider);
-      if (!_hasActualContent(editorContent)) {
-        _showMobileError('编辑器内容为空，无法发布');
-        return;
-      }
-
-      if (ImageService.isTotalContentExceeded(editorContent)) {
-        if (!mounted) return;
-        final tokens = NeumorphicTokens.ofContext(context);
-        final shouldProceed = await showDialog<bool>(
-          context: context,
-          builder: (context) => Dialog(
-            backgroundColor: tokens.surface,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-            ),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        NeumorphicIcon(
-                          StrawIcons.warning,
-                          size: 22,
-                          color: tokens.warning,
-                        ),
-                        const SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            '内容过大提示',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                              color: tokens.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    SizedBox(height: tokens.spaceMd),
-                    Text(
-                      '当前卡片内容超过 10MB，可能影响加密/解密性能。是否继续发布？',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: tokens.warning,
-                      ),
-                    ),
-                    SizedBox(height: tokens.spaceLg),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        NeumorphicButton(
-                          label: '取消',
-                          onPressed: () => Navigator.pop(context, false),
-                        ),
-                        const SizedBox(width: 12),
-                        NeumorphicButton(
-                          label: '继续发布',
-                          style: NeumorphicButtonStyle.primary,
-                          onPressed: () => Navigator.pop(context, true),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-        if (shouldProceed != true) {
-          setState(() {
-            _isLoading = false;
-            _encryptProgress = 0.0;
-          });
-          return;
-        }
-      }
-    }
-
-    final cancellationToken = CancellationToken();
-    _cancellationToken = cancellationToken;
-    setState(() {
-      _isLoading = true;
-      _isCancelling = false;
-      _encryptProgress = 0.0;
-    });
-
-    try {
-      final cryptoService = ref.read(cryptoServiceProvider);
-      final integrityService = ref.read(integrityServiceProvider);
-      final fileIOService = ref.read(fileIOServiceProvider);
-      final fileSelectionService = ref.read(fileSelectionServiceProvider);
-
-      // 根据内容来源准备载荷数据和元数据
-      final Uint8List? payloadBytes;
-      final PayloadMetadata payloadMetadata;
-
-      if (_contentSourceMode == ContentSourceMode.fileUpload) {
-        final pickedFile = ref.read(pickedFileProvider)!;
-        if (pickedFile.useStreamEncryption) {
-          // 大文件：不使用内存加密，后续用 encryptStream
-          payloadBytes = null;
-        } else {
-          payloadBytes = pickedFile.fileBytes;
-        }
-        payloadMetadata = PayloadMetadata(
-          sourceType: SourceType.rawFile,
-          originalExtension: pickedFile.extension,
-          originalFileName: pickedFile.fileName,
-        );
-      } else {
-        final editorContent = ref.read(editorContentProvider);
-        payloadBytes = Uint8List.fromList(utf8.encode(editorContent));
-        payloadMetadata = const PayloadMetadata(
-          sourceType: SourceType.richText,
-          originalExtension: 'delta',
-        );
-      }
-
-      // Generate/derive key
-      final Uint8List keyBytes;
-      String? keyBase64;
-      String? saltBase64;
-      String? kdfAlgorithm;
-      int? kdfIterations;
-
-      if (_encryptionMode == 'negotiated') {
-        final passphrase = _passphraseInputKey.currentState!.passphrase;
-        final salt = Uint8List(SALT_LENGTH_BYTES);
-        final secureRandom = Random.secure();
-        for (var i = 0; i < SALT_LENGTH_BYTES; i++) {
-          salt[i] = secureRandom.nextInt(256);
-        }
-
-        keyBytes = await cryptoService.deriveKeyFromPassphrase(
-          passphrase: passphrase,
-          salt: salt,
-        );
-
-        saltBase64 = base64Encode(salt);
-        kdfAlgorithm = KDF_ALGORITHM_PBKDF2;
-        kdfIterations = KDF_ITERATIONS;
-      } else {
-        final key = await cryptoService.generateKey();
-        keyBytes = key.bytes;
-        keyBase64 = key.base64;
-
-        final salt = Uint8List(SALT_LENGTH_BYTES);
-        final secureRandom = Random.secure();
-        for (var i = 0; i < SALT_LENGTH_BYTES; i++) {
-          salt[i] = secureRandom.nextInt(256);
-        }
-        saltBase64 = base64Encode(salt);
-      }
-
-      // 加密载荷
-      final EncryptResult encryptResult;
-      if (_contentSourceMode == ContentSourceMode.fileUpload) {
-        final pickedFile = ref.read(pickedFileProvider)!;
-        if (pickedFile.useStreamEncryption) {
-          // 大文件：使用流式加密
-          encryptResult = await cryptoService.encryptStream(
-            sourcePath: pickedFile.filePath!,
-            payloadMetadata: payloadMetadata,
-            key: keyBytes,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(current / total);
-              }
-            },
-          );
-        } else {
-          // 小文件：使用内存加密
-          encryptResult = await cryptoService.encrypt(
-            payloadBytes: payloadBytes!,
-            payloadMetadata: payloadMetadata,
-            key: keyBytes,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(current / total);
-              }
-            },
-          );
-        }
-      } else {
-        // 编辑器内容：使用内存加密
-        encryptResult = await cryptoService.encrypt(
-          payloadBytes: payloadBytes!,
-          payloadMetadata: payloadMetadata,
-          key: keyBytes,
-          cancellationToken: cancellationToken,
-          onProgress: (current, total) {
-            if (total > 0) {
-              _throttledSetProgress(current / total);
-            }
-          },
-        );
-      }
-
-      // 从 EncryptResult 构建 StrawContent
-      final strawContent = StrawContent(
-        encryptionAlgorithm: ENCRYPTION_ALGORITHM_AES_256_GCM,
-        chunkSize: encryptResult.chunkSize,
-        totalChunks: encryptResult.totalChunks,
-        originalPayloadSize: encryptResult.originalPayloadSize,
-        saltBase64: saltBase64,
-        kdfAlgorithm: kdfAlgorithm,
-        kdfIterations: kdfIterations,
-      );
-
-      // Assemble metadata
-      final now = DateTime.now().toUtc();
-      final formState = _metaFormKey.currentState!;
-      final isAnonymous = formState.isAnonymous;
-      final publisherAlias =
-          isAnonymous ? 'Anonymous' : formState.publisherAlias!;
-
-      final meta = CardMeta(
-        publisherAlias: publisherAlias,
-        publishDate: '${now.toIso8601String().split('.').first}Z',
-        title: formState.title,
-        isAnonymous: isAnonymous,
-        tags: formState.tags,
-        description:
-            formState.description.isEmpty ? null : formState.description,
-      );
-
-      final strawFileForHash = StrawFile(
-        formatVersion: const FormatVersion(2, 1, 0),
-        meta: meta,
-        content: strawContent,
-        integrity: const IntegrityInfo(hash: '', hashAlgorithm: 'HMAC-SHA256'),
-      );
-
-      // 构建不含哈希的二进制字节，计算 HMAC-SHA256 完整性哈希
-      final fileBytesWithoutHash = fileIOService.buildBinaryFileBytes(
-        strawFile: strawFileForHash,
-        chunks: encryptResult.chunks,
-      );
-      final hmacKey = cryptoService.deriveHmacKey(keyBytes);
-      final hash = integrityService.computeHmacFromBytes(
-        fileBytesWithoutHash,
-        hmacKey,
-      );
-      MemoryUtils.wipeBytes(hmacKey);
-
-      final strawFile = StrawFile(
-        formatVersion: const FormatVersion(2, 1, 0),
-        meta: meta,
-        content: strawContent,
-        integrity: IntegrityInfo(hash: hash, hashAlgorithm: 'HMAC-SHA256'),
-      );
-
-      // 构建二进制 .straw 数据
-      final strawBinaryData = fileIOService.buildBinaryFileBytes(
-        strawFile: strawFile,
-        chunks: encryptResult.chunks,
-      );
-
-      String savePath;
-
-      if (_effectiveExportFormat == 'png') {
-        final pngBytes = await CoverImageService.createStrawPng(
-          strawBinaryData: strawBinaryData,
-          title: meta.title,
-          publisherAlias: publisherAlias,
-          publishDate: meta.publishDate,
-          tags: meta.tags,
-          description: meta.description,
-          isAnonymous: isAnonymous,
-          customImageBytes: _customCoverBytes,
-        );
-
-        final pngSavePath = await fileSelectionService.saveFileBytes(
-          fileName: '${meta.title}.png',
-          bytes: pngBytes,
-          fileType: 'png',
-        );
-
-        if (pngSavePath == null) {
-          cryptoService.clearSensitiveData();
-          setState(() {
-            _isLoading = false;
-            _encryptProgress = 0.0;
-          });
-          return;
-        }
-
-        if (defaultTargetPlatform == TargetPlatform.android) {
-          await _notifyMediaStore(pngSavePath);
-        }
-
-        savePath = pngSavePath;
-      } else {
-        final strawSavePath = await fileSelectionService.saveFileBytes(
-          fileName: '${meta.title}.straw',
-          bytes: strawBinaryData,
-          fileType: 'straw',
-        );
-
-        if (strawSavePath == null) {
-          cryptoService.clearSensitiveData();
-          setState(() {
-            _isLoading = false;
-            _encryptProgress = 0.0;
-          });
-          return;
-        }
-
-        savePath = strawSavePath;
-      }
-
-      // Export key file if requested
-      if (_exportKeyFile && _encryptionMode == 'random') {
-        final keyPath = await fileSelectionService.saveFile(
-          fileName: '${meta.title}.key',
-          content: jsonEncode(
-            _buildKeyFile(keyBase64: keyBase64!, cardTitle: meta.title),
-          ),
-          fileType: 'key',
-        );
-
-        if (keyPath != null) {
-          try {
-            debugPrint('Key 文件写入成功: $keyPath');
-          } on Exception catch (e) {
-            debugPrint('Key 文件写入失败: $e');
-            _showMobileError('密钥文件写入失败：$e');
-          }
-        }
-      }
-
-      cryptoService.clearSensitiveData();
-
-      // Clear editor content (only in editor mode)
-      if (_contentSourceMode == ContentSourceMode.editor && mounted) {
-        ref.read(editorContentProvider.notifier).clear();
-      }
-
-      // Clear picked file (in file upload mode)
-      if (_contentSourceMode == ContentSourceMode.fileUpload && mounted) {
-        ref.read(pickedFileProvider.notifier).clear();
-      }
-
-      // 协商密钥模式：保存暗号引用（在清空之前）
-      final negotiatedPassphrase = _encryptionMode == 'negotiated'
-          ? _passphraseInputKey.currentState?.passphrase
-          : null;
-
-      if (_encryptionMode == 'negotiated') {
-        _passphraseInputKey.currentState?.clear();
-      }
-
-      setState(() {
-        _isLoading = false;
-        _encryptProgress = 0.0;
-        _showKey = true;
-        _generatedKeyBase64 = keyBase64;
-        _savedFilePath = savePath;
-      });
-
-      // 协商密钥模式发布成功后，提示保存暗号到保险库
-      if (negotiatedPassphrase != null &&
-          negotiatedPassphrase.isNotEmpty &&
-          mounted) {
-        final vaultService = ref.read(passphraseVaultServiceProvider);
-        final alreadySaved = await vaultService.containsPassphrase(
-          negotiatedPassphrase,
-        );
-        if (!alreadySaved && mounted) {
-          final shouldSave = await _showMobileSavePassphrasePrompt();
-          if ((shouldSave ?? false) && mounted) {
-            final saved = await AddPassphraseDialog.show(
-              context,
-              initialPassphrase: negotiatedPassphrase,
-            );
-            if (saved ?? false) {
-              ref.invalidate(passphraseEntriesProvider);
-            }
-          }
-        }
-      }
-
-      // Show success message
-      if (mounted) {
-        String saveMessage;
-        if (_effectiveExportFormat == 'png') {
-          saveMessage = l10n.pngSavedToPhotos;
-        } else {
-          saveMessage = l10n.strawSavedToDownloads;
-        }
-        if (_exportKeyFile && _encryptionMode == 'random') {
-          saveMessage = '$saveMessage\n${l10n.keySavedToDownloads}';
-        }
-        _showMobileSuccess(saveMessage);
-      }
-    } on OperationCancelledException {
-      // 用户取消加密，不显示错误，静默恢复初始状态
-      if (identical(_cancellationToken, cancellationToken)) {
-        _cancellationToken = null;
-      }
-      setState(() {
-        _isLoading = false;
-        _isCancelling = false;
-        _encryptProgress = 0.0;
-      });
-    } on Exception catch (e) {
-      if (identical(_cancellationToken, cancellationToken)) {
-        _cancellationToken = null;
-      }
-      _showMobileError(l10n.publishFailed(e.toString()));
-      setState(() {
-        _isLoading = false;
-        _isCancelling = false;
-        _encryptProgress = 0.0;
-      });
-    }
-  }
-
-  Future<bool> _showWeakPassphraseWarning() async {
-    final l10n = AppLocalizations.of(context)!;
-    final tokens = NeumorphicTokens.ofContext(context);
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => Dialog(
-        backgroundColor: tokens.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.warning,
-                      size: 22,
-                      color: tokens.warning,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        l10n.weakPassphraseTitle,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceMd),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.warning,
-                      size: 20,
-                      color: tokens.warning,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        l10n.passphraseWeakWarning,
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: tokens.warning,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.info,
-                      size: 20,
-                      color: tokens.inkSecondary,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        l10n.passphraseWeakSuggestion,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: tokens.inkSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceMd),
-                Text(
-                  l10n.passphraseWeakConfirm,
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                    color: tokens.textPrimary,
-                  ),
-                ),
-                SizedBox(height: tokens.spaceLg),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    NeumorphicButton(
-                      label: l10n.backToEdit,
-                      onPressed: () => Navigator.pop(context, false),
-                    ),
-                    const SizedBox(width: 12),
-                    NeumorphicButton(
-                      label: l10n.confirmContinue,
-                      style: NeumorphicButtonStyle.primary,
-                      onPressed: () => Navigator.pop(context, true),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    return result ?? false;
-  }
-
-  /// 显示移动端 PNG 原图发送强确认对话框
-  ///
-  /// PNG 知识卡片将加密数据嵌入图像像素，必须以原图方式发送。
-  /// 在用户点击发布按钮后、实际加密前进行强确认（不可点击外部关闭）。
-  ///
-  /// 返回：true 表示用户确认了解并继续发布，false 表示返回
-  Future<bool> _showPngOriginalImageWarning() async {
-    final l10n = AppLocalizations.of(context)!;
-    final tokens = NeumorphicTokens.ofContext(context);
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => Dialog(
-        backgroundColor: tokens.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.warning,
-                      size: 22,
-                      color: tokens.warning,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        l10n.pngOriginalImageConfirmTitle,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceMd),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.warning,
-                      size: 20,
-                      color: tokens.warning,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        l10n.pngOriginalImageConfirmBody,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: tokens.warning,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceLg),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    NeumorphicButton(
-                      label: l10n.backToEdit,
-                      onPressed: () => Navigator.pop(context, false),
-                    ),
-                    const SizedBox(width: 12),
-                    NeumorphicButton(
-                      label: l10n.confirmPublish,
-                      style: NeumorphicButtonStyle.primary,
-                      onPressed: () => Navigator.pop(context, true),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    return result ?? false;
-  }
-
-  /// 显示移动端发布后保存暗号提示对话框
-  Future<bool?> _showMobileSavePassphrasePrompt() async {
-    final l10n = AppLocalizations.of(context)!;
-    final tokens = NeumorphicTokens.ofContext(context);
-    return showDialog<bool>(
-      context: context,
-      builder: (context) => Dialog(
-        backgroundColor: tokens.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(tokens.radiusXLarge),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    NeumorphicIcon(
-                      StrawIcons.save,
-                      size: 22,
-                      color: tokens.inkPrimary,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        l10n.saveAfterPublish,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: tokens.spaceMd),
-                Text(
-                  l10n.saveAfterPublishDesc,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: tokens.textSecondary,
-                  ),
-                ),
-                SizedBox(height: tokens.spaceLg),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    NeumorphicButton(
-                      label: l10n.skipSave,
-                      onPressed: () => Navigator.pop(context, false),
-                    ),
-                    const SizedBox(width: 12),
-                    NeumorphicButton(
-                      label: l10n.savePassphraseAction,
-                      style: NeumorphicButtonStyle.primary,
-                      onPressed: () => Navigator.pop(context, true),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  bool _hasActualContent(String deltaJson) {
-    if (deltaJson.isEmpty) return false;
-
-    try {
-      final ops = jsonDecode(deltaJson) as List<dynamic>;
-      if (ops.isEmpty) return false;
-
-      final buffer = StringBuffer();
-      var hasNonTextContent = false;
-      for (final op in ops) {
-        if (op is Map) {
-          final insert = op['insert'];
-          if (insert is String) {
-            buffer.write(insert);
-          } else if (insert is Map) {
-            if (insert.containsKey('image') || insert.containsKey('video')) {
-              hasNonTextContent = true;
-            }
-          }
-        }
-      }
-
-      if (hasNonTextContent) return true;
-      return buffer.toString().trim().isNotEmpty;
-    } on Exception {
-      return false;
-    }
-  }
-
-  /// 从编辑器内容中提取首行文本
-  String _extractFirstLine(String deltaJson) {
-    if (deltaJson.isEmpty) return '';
-    try {
-      final ops = jsonDecode(deltaJson) as List<dynamic>;
-      final buffer = StringBuffer();
-      for (final op in ops) {
-        if (op is Map) {
-          final insert = op['insert'];
-          if (insert is String) {
-            buffer.write(insert);
-          }
-        }
-        final text = buffer.toString();
-        final newlineIndex = text.indexOf('\n');
-        if (newlineIndex >= 0) {
-          return text.substring(0, newlineIndex).trim();
-        }
-      }
-      return buffer.toString().trim();
-    } on Exception {
-      return '';
-    }
-  }
-
-  Map<String, dynamic> _buildKeyFile({
-    required String keyBase64,
-    required String cardTitle,
-  }) {
-    final now = DateTime.now().toUtc();
-    final timestamp = '${now.toIso8601String().split('.').first}Z';
-    final keyId = 'k_${now.millisecondsSinceEpoch}_${_generateRandomHex(4)}';
-
-    return {
-      'format_version': '1.0.0',
-      'key_metadata': {
-        'key_id': keyId,
-        'created_at': timestamp,
-        'associated_card_title': cardTitle,
-        'key_algorithm': 'AES-256-GCM',
-        'key_length_bits': 256,
-      },
-      'key_data': {'key_base64': keyBase64, 'encoding': 'base64'},
-      'integrity': {'hash': '', 'hash_algorithm': 'SHA-256'},
-    };
-  }
-
-  String _generateRandomHex(int length) {
-    final random = Random.secure();
-    return List.generate(
-      length,
-      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
-  }
-
-  Future<void> _notifyMediaStore(String filePath) async {
-    try {
-      await MediaScanner.loadMedia(path: filePath);
-      debugPrint('MediaStore scanned: $filePath');
-    } on Object catch (e) {
-      debugPrint('MediaStore notification failed for $filePath: $e');
-    }
-  }
-
-  Future<void> _pickMobileCoverImage() async {
-    final fileSelectionService = ref.read(fileSelectionServiceProvider);
-    final result = await fileSelectionService.pickImageFile();
-    if (result != null) {
-      final (bytes, _) = result;
-      if (mounted) {
-        setState(() => _customCoverBytes = bytes);
-      }
-    }
-  }
-
-  void _showMobileError(String message) {
-    if (!mounted) return;
-    final tokens = NeumorphicTokens.ofContext(context);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            NeumorphicIcon(
-              StrawIcons.error,
-              size: 20,
-              color: tokens.surface,
-            ),
-            const SizedBox(width: 8),
-            Flexible(child: Text(message)),
-          ],
-        ),
-        backgroundColor: tokens.error,
-        duration: const Duration(seconds: 3),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
-  void _showMobileSuccess(String message) {
-    if (!mounted) return;
-    final tokens = NeumorphicTokens.ofContext(context);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            NeumorphicIcon(
-              StrawIcons.check,
-              size: 20,
-              color: tokens.surface,
-            ),
-            const SizedBox(width: 8),
-            Flexible(child: Text(message)),
-          ],
-        ),
-        backgroundColor: tokens.success,
-        duration: const Duration(seconds: 5),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
   Widget _buildKeyDisplayScreen() {
     final l10n = AppLocalizations.of(context)!;
     final tokens = NeumorphicTokens.ofContext(context);
-    final isNegotiated = _encryptionMode == 'negotiated';
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
     return Scaffold(
@@ -3954,23 +2320,7 @@ class _PublishDialogMobileState extends ConsumerState<_PublishDialogMobile> {
                     ],
                   ),
                   SizedBox(height: tokens.spaceMd),
-                  Text(
-                    l10n.filePathLabel,
-                    style: TextStyle(
-                      color: tokens.textSecondary,
-                      fontSize: 13,
-                    ),
-                  ),
-                  Text(
-                    _savedFilePath ?? l10n.unknownValue,
-                    style: TextStyle(fontSize: 12, color: tokens.textHint),
-                  ),
-                  SizedBox(height: tokens.spaceMd),
-                  PublishSecurityNotices(
-                    exportFormat: _effectiveExportFormat,
-                    isNegotiated: isNegotiated,
-                    keyBase64: _generatedKeyBase64,
-                  ),
+                  _buildPublicationResult(),
                 ],
               ),
             ),

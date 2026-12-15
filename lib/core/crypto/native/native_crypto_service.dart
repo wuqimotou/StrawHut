@@ -20,27 +20,11 @@ import 'package:strawhut/core/errors/crypto_exception.dart';
 import 'package:strawhut/core/integrity/integrity_service.dart';
 import 'package:strawhut/core/utils/cancellation_token.dart';
 
-/// 原生加密服务实现
+/// 使用平台通道生成随机密钥并请求 PBKDF2 派生。
 ///
-/// 通过 [PlatformCryptoChannel] 调用平台原生加密 API，
-/// 替代基于 pointycastle + encrypt 的纯 Dart 实现。
-///
-/// 架构设计：
-/// - 通过构造函数注入 PlatformCryptoChannel，不直接依赖平台判断
-/// - Windows FFI 同步调用对大内容（>64KB）自动移入 Isolate
-/// - Android MethodChannel 本身异步，不阻塞 UI
-///
-/// 分块加密/解密说明：
-/// - 当前 [PlatformCryptoChannel.encryptAesGcm] 不支持传入自定义 IV，
-///   因此分块加密/解密操作使用 `encrypt` 包（纯 Dart AES-256-GCM）实现，
-///   以确保每个分块的 IV 可控。
-/// - 密钥生成和 PBKDF2 仍使用平台原生 API 获取硬件加速。
-/// - 未来可通过扩展 PlatformCryptoChannel 接口（增加 encryptAesGcmWithIv）
-///   来实现分块操作的原生加速。
-///
-/// 性能提升：
-/// - PBKDF2 密钥派生：5-10x 加速（利用平台硬件加速）
-/// - AES-GCM 加解密（单块模式）：3-10x 加速（利用 AES-NI 指令集）
+/// [PlatformCryptoChannel] 由调用方注入。分块计算在 Dart 隔离区执行，
+/// v2.1 用 PointyCastle 绑定 AAD，v2.0 兼容路径使用 encrypt。
+/// 首块包含元数据，后续块由 [ParallelChunkProcessor] 并发调度。
 class NativeCryptoService implements ICryptoService {
   /// 创建原生加密服务
   ///
@@ -125,8 +109,7 @@ class NativeCryptoService implements ICryptoService {
 
   /// 加密载荷（统一接口）
   ///
-  /// 使用 `encrypt` 包实现分块加密，确保每个分块的 IV 可控。
-  /// 未来可扩展 PlatformCryptoChannel 接口以支持原生加速。
+  /// 分块加密在 Dart 隔离区执行，每个分块单独生成 IV。
   @override
   Future<EncryptResult> encrypt({
     required Uint8List payloadBytes,
@@ -245,7 +228,7 @@ class NativeCryptoService implements ICryptoService {
 
   /// 解密载荷（统一接口）
   ///
-  /// 使用 `encrypt` 包实现分块解密。
+  /// 根据文件版本选择带或不带 AAD 的分块解密实现。
   @override
   Future<DecryptResult> decrypt({
     required List<ChunkInfo> chunks,
@@ -352,7 +335,7 @@ class NativeCryptoService implements ICryptoService {
 
   /// 流式加密（大文件场景）
   ///
-  /// 使用平台通道的 generateRandom 生成 IV，encrypt 包执行 AES-GCM 加密。
+  /// 在隔离区中并行处理分块，以原始顺序返回或交给 onChunk。
   @override
   Future<EncryptResult> encryptStream({
     required String sourcePath,
@@ -362,6 +345,7 @@ class NativeCryptoService implements ICryptoService {
     void Function(int current, int total)? onProgress,
     bool useV21Security = true,
     CancellationToken? cancellationToken,
+    EncryptedChunkWriter? onChunk,
   }) async {
     cancellationToken?.throwIfCancelled();
     _validateKeyLength(key);
@@ -405,7 +389,9 @@ class NativeCryptoService implements ICryptoService {
       // ---- 第一个分块 ----
       final firstPayloadSize = min(firstChunkPayloadCapacity, fileSize);
       final firstPayloadData = await raf.read(firstPayloadSize);
-
+      if (firstPayloadData.length != firstPayloadSize) {
+        throw const FileSystemException('Source file size changed');
+      }
       final firstChunkPlaintext = Uint8List(2 + metadataLen + firstPayloadSize)
         ..[0] = metadataLen & 0xFF
         ..[1] = (metadataLen >> 8) & 0xFF
@@ -428,14 +414,17 @@ class NativeCryptoService implements ICryptoService {
         ),
       );
       cancellationToken?.throwIfCancelled();
-      chunks.add(
-        ChunkInfo(iv: firstResult.iv, encryptedData: firstResult.encryptedData),
-      );
+      final first = ChunkInfo(iv: firstResult.iv, encryptedData: firstResult.encryptedData);
+      if (onChunk == null) {
+        chunks.add(first);
+      } else {
+        await onChunk(first, totalChunks, fileSize);
+      }
       onProgress?.call(1, totalChunks);
 
       // ---- 后续分块：分批预读 + 并行加密 ----
-      // 策略：每批预读 concurrency 个分块到内存，并行加密后追加到 chunks，
-      // 再读下一批。避免预读所有分块导致大文件 OOM，同时利用多核加速。
+      // 每批最多保留 concurrency 个输入及其输出，按原顺序交给写入器。
+      // 未提供写入器时仍将结果累积在 chunks 中。
       var chunkIndex = 1;
       final batchSize = _parallelProcessor.concurrency;
       while (await raf.position() < fileSize) {
@@ -447,7 +436,10 @@ class NativeCryptoService implements ICryptoService {
           final remaining = fileSize - await raf.position();
           final readSize = min(chunkSize, remaining);
           final chunkData = await raf.read(readSize);
-          batchPlaintexts.add(Uint8List.fromList(chunkData));
+          if (chunkData.length != readSize) {
+            throw const FileSystemException('Source file size changed');
+          }
+          batchPlaintexts.add(chunkData);
         }
 
         // 并行加密本批分块
@@ -458,23 +450,26 @@ class NativeCryptoService implements ICryptoService {
           key: key,
           useV21Security: useV21Security,
           cancellationToken: cancellationToken,
-          onProgress: (completed, total) {
-            // completed 是本批已完成数，需要加上之前已完成的 chunkIndex
-            onProgress?.call(chunkIndex + completed, total);
+          onProgress: (completed, _) {
+            onProgress?.call(chunkIndex + completed, totalChunks);
           },
         );
 
         for (final result in batchResults) {
-          chunks.add(
-            ChunkInfo(
-              iv: result.iv,
-              encryptedData: result.encryptedData,
-            ),
-          );
+          cancellationToken?.throwIfCancelled();
+          final chunk = ChunkInfo(iv: result.iv, encryptedData: result.encryptedData);
+          if (onChunk == null) {
+            chunks.add(chunk);
+          } else {
+            await onChunk(chunk, totalChunks, fileSize);
+          }
         }
         chunkIndex += batchPlaintexts.length;
       }
-
+      cancellationToken?.throwIfCancelled();
+      if (await raf.length() != fileSize) {
+        throw const FileSystemException('Source file size changed');
+      }
       return EncryptResult(
         chunks: chunks,
         chunkSize: chunkSize,

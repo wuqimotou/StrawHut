@@ -23,19 +23,17 @@ class PickedFileInfo {
 
   final String fileName;
 
-  /// 文件字节（小文件时使用）
-  /// 大文件时为 null，应使用 [filePath] 配合流式加密
+  /// 仅在选择器没有提供可读路径但已返回字节时使用。
   final Uint8List? fileBytes;
 
   final int fileSize;
   final String extension;
 
-  /// 文件路径（大文件时使用流式加密）
-  /// 安卓端可能为 content:// URI，需要平台处理
+  /// 选择器或拖放提供的本地文件路径，发布时按块处理。
   final String? filePath;
 
   /// 是否应使用流式加密
-  bool get useStreamEncryption => filePath != null && fileBytes == null;
+  bool get useStreamEncryption => filePath != null;
 }
 
 @riverpod

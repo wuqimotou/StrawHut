@@ -648,7 +648,7 @@ void main() {
   group('FileIOService.buildBinaryFileBytes', () {
     test('应该生成正确的二进制格式', () {
       // 测试：buildBinaryFileBytes 应该按照 StrawHut 二进制格式生成字节数据
-      final strawFile = createTestStrawFile();
+      final strawFile = createTestStrawFile(formatVersion: STRAW_FORMAT_VERSION);
       final chunks = createTestChunks();
 
       final bytes = fileIOService.buildBinaryFileBytes(
@@ -662,7 +662,7 @@ void main() {
       // 验证 Magic Bytes 正确（"STRAWHUT"）
       expect(bytes.sublist(0, 8), equals(STRAW_MAGIC_BYTES));
 
-      // 验证版本号正确（Major = 2, Minor = 0）
+      // 验证当前版本号
       final majorVersion = bytes[8] | (bytes[9] << 8);
       final minorVersion = bytes[10] | (bytes[11] << 8);
       expect(majorVersion, equals(BINARY_FORMAT_MAJOR));
@@ -671,7 +671,7 @@ void main() {
 
     test('应该按照正确的顺序组装二进制数据', () {
       // 测试：二进制格式应该按照 Magic Bytes + Version + Header Size + JSON Header + Chunks 的顺序
-      final strawFile = createTestStrawFile();
+      final strawFile = createTestStrawFile(formatVersion: STRAW_FORMAT_VERSION);
       final chunks = createTestChunks();
 
       final bytes = fileIOService.buildBinaryFileBytes(

@@ -17,18 +17,9 @@ import 'package:strawhut/presentation/widgets/neumorphic_icon.dart';
 
 /// 首页操作按钮组件
 ///
-/// 显示首页的核心操作按钮组，包括：
-/// - "新建知识卡片" 按钮：导航到 EditorScreen
-/// - "打开知识卡片" 按钮：触发文件选择器，选择 .straw 文件后导航到 ReaderScreen
-///
-/// 架构位置：应用层（Presentation Layer）→ 首页子组件
-/// 使用场景：HomeScreen 的 body 中使用
-///
-/// 按钮交互流程：
-/// 1. 点击"新建知识卡片" → go_router 导航到 /editor
-/// 2. 点击"打开知识卡片" → 调用 FilePicker 选择文件
-///    → 验证文件扩展名为 .straw
-///    → go_router 导航到 /reader?path=xxx
+/// 发布时选择进入富文本编辑器或直接加密文件。
+/// 解密时桌面和 Android 文件选择器均传递路径，
+/// 相册入口传递图片字节。阅读器负责识别和解析卡片。
 class ActionButtons extends ConsumerWidget {
   /// 创建操作按钮组件实例
   const ActionButtons({super.key});
@@ -37,7 +28,7 @@ class ActionButtons extends ConsumerWidget {
   ///
   /// 布局结构：
   /// - Column 布局，垂直排列两个按钮
-  /// - 使用 ElevatedButton 样式，带有图标和文字
+  /// - 使用 NeumorphicButton，带有图标和文字
   /// - 按钮之间有足够的间距
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -304,7 +295,9 @@ class ActionButtons extends ConsumerWidget {
 
   /// 从相册选择 .png 文件（Android 使用 image_picker，Desktop 使用 FilePicker）
   Future<void> _doOpenCardFromGallery(
-      BuildContext context, WidgetRef ref,) async {
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
     Uint8List bytes;
     String fileName;
 
@@ -337,27 +330,12 @@ class ActionButtons extends ConsumerWidget {
 
   /// 从文件系统选择 .straw 或 .png 文件
   ///
-  /// 安卓端使用路径模式（withData: false），避免将大文件加载到内存导致 OOM。
-  /// 桌面端仍使用字节模式。
+  /// 两端优先传路径，阅读器可直接读头并逐块解密。
   Future<void> _doOpenCard(BuildContext context, WidgetRef ref) async {
-    final fileSelectionService = ref.read(fileSelectionServiceProvider);
-
-    if (fileSelectionService.isAndroid) {
-      // 安卓端：使用路径模式，避免将大文件加载到内存
-      final filePath = await fileSelectionService.pickStrawOrPngFilePath();
-      if (filePath == null) return;
-      if (context.mounted) {
-        context.go('/reader?path=${Uri.encodeComponent(filePath)}');
-      }
-    } else {
-      // 桌面端：使用字节模式
-      final result = await fileSelectionService.pickStrawOrPngFile();
-      if (result == null) return;
-      final (bytes, fileName) = result;
-      if (context.mounted) {
-        ref.read(pendingFileBytesProvider.notifier).state = (bytes, fileName);
-        context.go('/reader?path=${Uri.encodeComponent(fileName)}');
-      }
+    final path =
+        await ref.read(fileSelectionServiceProvider).pickStrawOrPngFilePath();
+    if (path != null && context.mounted) {
+      context.go('/reader?path=${Uri.encodeComponent(path)}');
     }
   }
 }

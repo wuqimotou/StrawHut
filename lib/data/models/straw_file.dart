@@ -55,7 +55,7 @@ class StrawFile {
 
   /// 将 StrawFile 组装为 JSON 字符串（仅 JSON Header 部分）
   ///
-  /// 在二进制 .straw v2.0 格式中，此方法生成的是嵌入二进制文件中的
+  /// 在二进制 .straw v2.x 格式中，此方法生成的是嵌入二进制文件中的
   /// JSON Header 字符串，不包含加密分块数据。
   String assembleHeaderToJson() => jsonEncode(toJson());
 

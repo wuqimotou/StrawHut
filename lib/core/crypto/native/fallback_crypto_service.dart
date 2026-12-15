@@ -11,11 +11,11 @@ import 'package:strawhut/core/utils/cancellation_token.dart';
 /// 带回退的加密服务
 ///
 /// 优先使用原生平台 API，如果不可用则回退到纯 Dart 实现。
-/// 在 App 启动时主动初始化 delegate，避免首次加密时的冷启动延迟。
+/// 提供器创建时主动初始化，也可在首次请求时选择委托。
 ///
 /// 回退触发条件：
 /// - Android: MethodChannel 调用失败
-/// - Windows: BCrypt API 不可用（版本低于 19041）或 FFI 通道探测失败
+/// - Windows: FFI 随机数探测失败。PBKDF2 不可用时可单独回退
 /// - 其他平台: isNativeSupported 为 false，直接使用纯 Dart 实现
 class FallbackCryptoService implements ICryptoService {
   /// 创建带回退的加密服务
@@ -32,12 +32,12 @@ class FallbackCryptoService implements ICryptoService {
   /// 是否已完成初始化
   bool _initialized = false;
 
-  /// 主动初始化 delegate，应在 App 启动时调用
+  /// 主动初始化 delegate，由提供器创建时调用
   ///
   /// 提前完成平台检测和原生通道初始化，避免首次加密操作时
   /// 的延迟。如不调用此方法，将在首次加密操作时懒初始化。
   ///
-  /// 此方法是幂等的，重复调用无副作用。
+  /// 初始化完成后再次调用将直接返回。
   Future<void> initialize() async {
     if (_initialized) return;
     _delegate = await _createDelegate();
@@ -224,6 +224,7 @@ class FallbackCryptoService implements ICryptoService {
     void Function(int current, int total)? onProgress,
     bool useV21Security = true,
     CancellationToken? cancellationToken,
+    EncryptedChunkWriter? onChunk,
   }) async {
     final delegate = await _getDelegate();
     try {
@@ -235,6 +236,7 @@ class FallbackCryptoService implements ICryptoService {
         onProgress: onProgress,
         useV21Security: useV21Security,
         cancellationToken: cancellationToken,
+        onChunk: onChunk,
       );
     } on UnsupportedError { // ignore: avoid_catching_errors, Windows 平台不支持原生 PBKDF2 需要捕获 UnsupportedError 向上抛出
       final dartService = CryptoService(integrityService);
@@ -246,6 +248,7 @@ class FallbackCryptoService implements ICryptoService {
         onProgress: onProgress,
         useV21Security: useV21Security,
         cancellationToken: cancellationToken,
+        onChunk: onChunk,
       );
     }
   }

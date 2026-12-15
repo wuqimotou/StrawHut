@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:strawhut/app/routes.dart';
+import 'package:strawhut/presentation/screens/reader/reader_screen.dart';
 
 /// 应用路由单元测试
 ///
@@ -13,7 +14,7 @@ import 'package:strawhut/app/routes.dart';
 /// - appRouter 实例正确创建
 /// - 初始路由位置为 '/'
 /// - 包含 3 条路由：/, /editor, /reader
-/// - 每条路由都配置了 name 和 builder
+/// - 每条路由都配置了 name 和页面构建逻辑
 /// - 路由能正确构建对应的页面 Widget
 void main() {
   Widget createTestableApp() {
@@ -143,15 +144,14 @@ void main() {
         expect(readerRoute.name, 'reader');
       });
 
-      test('阅读器路由应构建 ReaderScreen Widget', () {
+      test('阅读器路由按每次分享单独创建页面', () {
         final routes = appRouter.configuration.routes;
         final readerRoute = routes.cast<GoRoute>().firstWhere(
               (route) => route.path == '/reader',
               orElse: () => throw Exception('未找到路径为 "/reader" 的路由'),
             );
 
-        // 验证 builder 存在
-        expect(readerRoute.builder, isNotNull);
+        expect(readerRoute.pageBuilder, isNotNull);
       });
     });
 
@@ -182,6 +182,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(appRouter.routerDelegate.currentConfiguration.uri.path, '/reader');
+        expect(find.byType(ReaderScreen), findsOneWidget);
       });
 
       testWidgets('从编辑器页面可以返回首页',

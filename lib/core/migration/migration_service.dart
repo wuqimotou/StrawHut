@@ -2,11 +2,16 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:strawhut/core/crypto/crypto_constants.dart';
 import 'package:strawhut/core/crypto/crypto_models.dart';
 import 'package:strawhut/core/crypto/crypto_service.dart';
+import 'package:strawhut/core/file_io/card_container.dart';
 import 'package:strawhut/core/file_io/file_io_service.dart';
+import 'package:strawhut/core/file_io/legacy_card.dart';
 import 'package:strawhut/core/integrity/integrity_service.dart';
+import 'package:strawhut/core/platform/android_file_saver.dart';
+import 'package:strawhut/core/utils/memory_utils.dart';
 import 'package:strawhut/data/models/card_meta.dart';
 import 'package:strawhut/data/models/format_version.dart';
 import 'package:strawhut/data/models/integrity_info.dart';
@@ -27,7 +32,7 @@ class MigrationResult {
     this.errorMessage,
   });
 
-  /// 是否迁移成功
+  /// 写出并回读校验成功。
   final bool success;
 
   /// 输出文件路径
@@ -40,7 +45,7 @@ class MigrationResult {
 /// 迁移服务
 ///
 /// 将旧版 JSON 格式的 .straw 文件迁移到新版二进制格式。
-/// 调用方负责解密旧版文件内容，此服务只负责用新格式重新加密保存。
+/// 原文件只读，生成独立副本并验证该副本。
 class MigrationService {
   /// 创建迁移服务实例
   ///
@@ -60,33 +65,94 @@ class MigrationService {
   final IntegrityService _integrityService;
   final FileIOService _fileIOService;
 
-  /// 检测字节数据是否为旧版 JSON 格式
-  ///
-  /// 旧版文件以 `{` 开头（0x7B），新版以 "STRAWHUT" Magic Bytes 开头。
-  static bool isOldFormat(Uint8List bytes) {
-    if (bytes.length < 8) return false;
-    // 先检查是否为新版格式（Magic Bytes "STRAWHUT"）
-    var isMagicBytes = true;
-    for (var i = 0; i < STRAW_MAGIC_BYTES.length; i++) {
-      if (bytes[i] != STRAW_MAGIC_BYTES[i]) {
-        isMagicBytes = false;
-        break;
-      }
-    }
-    if (isMagicBytes) return false;
-    // 检查是否以 { 开头（旧版 JSON 格式）
-    return bytes.isNotEmpty && bytes[0] == 0x7B;
-  }
+  static bool isOldFormat(Uint8List bytes) => isLegacyJson(bytes);
 
-  /// 检测文件是否为旧版 JSON 格式
   static Future<bool> isOldFormatFile(String filePath) async {
     final file = File(filePath);
-    if (!file.existsSync()) return false;
-    final bytes = await file.readAsBytes();
-    return isOldFormat(bytes);
+    if (!await file.exists()) return false;
+    final reader = await file.open();
+    try {
+      return isOldFormat(await reader.read(1024));
+    } finally {
+      await reader.close();
+    }
   }
 
-  /// 将已解密的旧版内容迁移到新格式
+  /// 旧版发布器以空 hash 序列化整个 JSON。保留字段顺序与可选字段。
+  LegacyCard parseLegacy(Uint8List bytes) {
+    final json = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final integrity = json['integrity'] as Map<String, dynamic>;
+    final hash = integrity['hash'] as String;
+    integrity['hash'] = '';
+    if (FormatVersion.fromString(json['format_version'] as String).major != 1 ||
+        integrity['hash_algorithm'] != HASH_ALGORITHM_SHA256 ||
+        !_integrityService.verifyIntegrity(
+          content: jsonEncode(json),
+          expectedHash: hash,
+        )) {
+      throw const FormatException('Invalid legacy card');
+    }
+    final content =
+        EncryptedContent.fromJson(json['content'] as Map<String, dynamic>);
+    if (content.algorithm != ENCRYPTION_ALGORITHM_AES_256_GCM ||
+        (content.kdfAlgorithm != null &&
+            (content.kdfAlgorithm != KDF_ALGORITHM_PBKDF2 ||
+                content.saltBase64 == null ||
+                (content.kdfIterations ?? 0) <= 0))) {
+      throw const FormatException('Unsupported legacy content');
+    }
+    return (
+      meta: CardMeta.fromJson(json['meta'] as Map<String, dynamic>),
+      content: content
+    );
+  }
+
+  Future<MigrationResult> migrateLegacy({
+    required LegacyCard card,
+    required String credential,
+    required String outputPath,
+  }) async {
+    final content = card.content;
+    Uint8List? key;
+    Uint8List? plaintext;
+    try {
+      key = content.kdfAlgorithm == null
+          ? base64Decode(credential.trim())
+          : await _cryptoService.deriveKeyFromPassphrase(
+              passphrase: credential,
+              salt: base64Decode(content.saltBase64!),
+              iterations: content.kdfIterations!,
+            );
+      if (key.length != KEY_LENGTH_BYTES) throw const FormatException();
+      plaintext = _cryptoService.decryptLegacyContent(
+        encryptedDataBase64: content.encryptedDataBase64,
+        ivBase64: content.ivBase64,
+        key: key,
+      );
+      final delta = utf8.decode(plaintext);
+      if (jsonDecode(delta) is! List) throw const FormatException();
+      return await migrateFromDecryptedContent(
+        deltaJson: delta,
+        meta: card.meta,
+        key: key,
+        outputPath: outputPath,
+        saltBase64: content.saltBase64,
+        kdfAlgorithm: content.kdfAlgorithm,
+        kdfIterations: content.kdfIterations,
+      );
+    } on Exception {
+      return MigrationResult(
+        success: false,
+        outputPath: outputPath,
+        errorMessage: 'credential',
+      );
+    } finally {
+      if (key != null) MemoryUtils.wipeBytes(key);
+      if (plaintext != null) MemoryUtils.wipeBytes(plaintext);
+    }
+  }
+
+  /// 将已解密的富文本迁移到新版二进制卡片。
   ///
   /// [deltaJson]: 旧版解密后的 Delta JSON 字符串
   /// [meta]: 旧版的元数据
@@ -104,9 +170,10 @@ class MigrationService {
     String? kdfAlgorithm,
     int? kdfIterations,
   }) async {
+    File? created;
     try {
       // 1. 使用新格式重新加密
-      final payloadBytes = Uint8List.fromList(utf8.encode(deltaJson));
+      final payloadBytes = utf8.encode(deltaJson);
       const payloadMetadata = PayloadMetadata(
         sourceType: SourceType.richText,
         originalExtension: 'delta',
@@ -129,90 +196,94 @@ class MigrationService {
         kdfIterations: kdfIterations,
       );
 
-      // 3. 先构建不含 hash 的文件，计算完整性哈希
-      final strawFileForHash = StrawFile(
-        formatVersion: FormatVersion.fromString(STRAW_FORMAT_VERSION),
+      final bytes = buildCardContainer(
+        cryptoService: _cryptoService,
+        integrityService: _integrityService,
+        fileIOService: _fileIOService,
         meta: meta,
         content: strawContent,
-        integrity: const IntegrityInfo(
-          hash: '',
-          hashAlgorithm: HASH_ALGORITHM_SHA256,
-        ),
-      );
-
-      final headerJson = strawFileForHash.assembleHeaderToJson();
-      final headerBytes = Uint8List.fromList(utf8.encode(headerJson));
-      final fileBytesWithoutHash = _buildBinaryFileBytes(
-        headerBytes: headerBytes,
         chunks: encryptResult.chunks,
+        key: key,
       );
-      final hash = _integrityService.computeHashFromBytes(fileBytesWithoutHash);
-
-      // 4. 构建最终的 StrawFile（含完整性哈希）
-      final strawFile = StrawFile(
-        formatVersion: FormatVersion.fromString(STRAW_FORMAT_VERSION),
-        meta: meta,
-        content: strawContent,
-        integrity: IntegrityInfo(
-          hash: hash,
-          hashAlgorithm: HASH_ALGORITHM_SHA256,
-        ),
-      );
-
-      // 5. 写入新文件
-      await _fileIOService.writeStrawFile(
-        strawFile: strawFile,
-        chunks: encryptResult.chunks,
-        targetPath: outputPath,
-      );
-
+      final Uint8List saved;
+      if (Platform.isAndroid) {
+        final uri = await AndroidFileSaver.saveToDownloads(
+          fileName: outputPath,
+          exclusive: true,
+          mimeType: 'application/octet-stream',
+          bytes: bytes,
+        );
+        if (uri == null) throw const FileSystemException();
+        saved = await AndroidFileSaver.readBytes(uri);
+      } else {
+        created = await File(outputPath).create(exclusive: true);
+        await created.writeAsBytes(bytes, flush: true);
+        saved = await created.readAsBytes();
+      }
+      if (!listEquals(bytes, saved)) throw const FileSystemException();
+      await _verify(saved, key, payloadBytes);
       return MigrationResult(success: true, outputPath: outputPath);
-    } on Exception catch (e) {
+    } on Exception {
+      if (created != null) {
+        try {
+          await created.delete();
+        } on FileSystemException {
+          // 仅清理本次新建的文件。保留原始写入或验证错误。
+        }
+      }
       return MigrationResult(
         success: false,
         outputPath: outputPath,
-        errorMessage: '迁移失败：$e',
+        errorMessage: 'output',
       );
     }
   }
 
-  /// 构建二进制文件字节数据（用于哈希计算）
-  ///
-  /// 按照 .straw v2.0 二进制格式组装文件字节：
-  /// Magic Bytes + Version + Header Size + Header JSON + Chunks
-  Uint8List _buildBinaryFileBytes({
-    required Uint8List headerBytes,
-    required List<ChunkInfo> chunks,
-  }) {
-    final builder = BytesBuilder()..add(STRAW_MAGIC_BYTES);
-    // Version Major (uint16 LE)
-    _writeUint16LE(builder, BINARY_FORMAT_MAJOR);
-    // Version Minor (uint16 LE)
-    _writeUint16LE(builder, BINARY_FORMAT_MINOR);
-    // Header Size (uint32 LE)
-    _writeUint32LE(builder, headerBytes.length);
-    // Header JSON
-    builder.add(headerBytes);
-    // Chunks
-    for (final chunk in chunks) {
-      builder.add(chunk.iv);
-      _writeUint32LE(builder, chunk.encryptedData.length);
-      builder.add(chunk.encryptedData);
+  Future<void> _verify(
+    Uint8List saved,
+    Uint8List key,
+    Uint8List expected,
+  ) async {
+    final parsed = await _fileIOService.readStrawFileFromBytes(saved);
+    final file = parsed.strawFile;
+    if (file.formatVersion.toString() != STRAW_FORMAT_VERSION ||
+        file.integrity.hashAlgorithm != HASH_ALGORITHM_HMAC_SHA256) {
+      throw const FormatException('Unexpected migrated format');
     }
-    return builder.toBytes();
-  }
-
-  void _writeUint16LE(BytesBuilder builder, int value) {
-    builder
-      ..addByte(value & 0xFF)
-      ..addByte((value >> 8) & 0xFF);
-  }
-
-  void _writeUint32LE(BytesBuilder builder, int value) {
-    builder
-      ..addByte(value & 0xFF)
-      ..addByte((value >> 8) & 0xFF)
-      ..addByte((value >> 16) & 0xFF)
-      ..addByte((value >> 24) & 0xFF);
+    final hmacKey = _cryptoService.deriveHmacKey(key);
+    try {
+      final hash = await _integrityService.computeHmacFromChunks(
+        strawFile: StrawFile(
+          formatVersion: file.formatVersion,
+          meta: file.meta,
+          content: file.content,
+          integrity: const IntegrityInfo(
+            hash: '',
+            hashAlgorithm: HASH_ALGORITHM_HMAC_SHA256,
+          ),
+        ),
+        chunks: parsed.chunks,
+        hmacKey: hmacKey,
+      );
+      if (file.integrity.hash != hash) throw const FormatException();
+    } finally {
+      MemoryUtils.wipeBytes(hmacKey);
+    }
+    final decrypted = await _cryptoService.decrypt(
+      chunks: parsed.chunks,
+      key: key,
+      chunkSize: file.content.chunkSize,
+      originalPayloadSize: file.content.originalPayloadSize,
+      useV21Security: true,
+    );
+    try {
+      if (!listEquals(decrypted.payloadBytes, expected)) {
+        throw const FormatException();
+      }
+    } finally {
+      MemoryUtils.wipeBytes(decrypted.payloadBytes);
+    }
   }
 }
+
+typedef LegacyCard = ({CardMeta meta, EncryptedContent content});

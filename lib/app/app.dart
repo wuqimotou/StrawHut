@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 import 'package:strawhut/app/routes.dart';
@@ -51,82 +50,93 @@ class StrawHutApp extends ConsumerStatefulWidget {
   ConsumerState<StrawHutApp> createState() => _StrawHutAppState();
 }
 
-class _StrawHutAppState extends ConsumerState<StrawHutApp>
-    with WidgetsBindingObserver {
-  late final IntentHandler _intentHandler;
-  StreamSubscription<List<SharedMediaFile>>? _intentStreamSubscription;
+class _StrawHutAppState extends ConsumerState<StrawHutApp> {
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+  final _intentHandler = IntentHandler();
+  StreamSubscription<List<SharedMediaFile>>? _subscription;
+  int _shareId = 0;
+  SharedCardSource? _cachedShare;
+
+  void _releaseUnusedShare() {
+    final source = _cachedShare;
+    if (source == null) return;
+    final uri = appRouter.routerDelegate.currentConfiguration.uri;
+    if (uri.path == '/reader' && uri.queryParameters['path'] == source.path) {
+      return;
+    }
+    _cachedShare = null;
+    unawaited(source.release());
+  }
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _intentHandler = IntentHandler();
-
-    // Initialize intent handling after first frame
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _initializeIntentHandler();
-    });
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      appRouter.routerDelegate.addListener(_releaseUnusedShare);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_initializeIntentHandler());
+      });
+    }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _intentStreamSubscription?.cancel();
-    _intentHandler.dispose();
+    appRouter.routerDelegate.removeListener(_releaseUnusedShare);
+    unawaited(_cachedShare?.release());
+    unawaited(_subscription?.cancel());
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Future: handle lifecycle events at app level if needed
-  }
-
   Future<void> _initializeIntentHandler() async {
-    if (!mounted) return;
-
-    await _intentHandler.initialize();
-
-    // Handle initial shared files (app launched via intent)
-    final initialFiles = _intentHandler.consumeInitialFiles();
-    if (initialFiles != null && initialFiles.isNotEmpty) {
-      await _handleSharedFiles(initialFiles);
+    try {
+      _subscription = _intentHandler.sharedFilesStream.listen(
+        _handleSharedFiles,
+        onError: (Object _) => _notifyShare(),
+      );
+      final initial = await _intentHandler.takeInitialFiles();
+      if (mounted && _shareId == 0) await _handleSharedFiles(initial);
+    } on Exception {
+      if (_shareId == 0) _notifyShare();
     }
-
-    // Listen for files shared while app is running
-    _intentStreamSubscription = _intentHandler.sharedFilesStream.listen((
-      List<SharedMediaFile> files,
-    ) {
-      if (mounted) {
-        _handleSharedFiles(files);
-      }
-    });
   }
 
-  /// Handle shared files received via Android Intent
+  void _notifyShare({bool multiple = false}) {
+    final messenger = _messenger.currentState;
+    if (!mounted || messenger == null) return;
+    final l10n = AppLocalizations.of(messenger.context)!;
+    messenger
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(multiple ? l10n.firstSharedOnly : l10n.shareReadFailed),
+        ),
+      );
+  }
+
   Future<void> _handleSharedFiles(List<SharedMediaFile> files) async {
-    if (files.isEmpty || !mounted) return;
-
-    final file = files.first;
-    final fileName = _intentHandler.getFileName(file);
-    final bytes = await _intentHandler.readFileBytes(file);
-
-    if (bytes == null) {
-      debugPrint('StrawHutApp: Failed to read shared file bytes: ${file.path}');
-      return;
-    }
-
-    // Store file bytes in pendingFileBytesProvider
-    ref.read(pendingFileBytesProvider.notifier).state = (bytes, fileName);
-
-    // Load the file into CurrentCard provider
-    final cardNotifier = ref.read(currentCardProvider.notifier);
-    await cardNotifier.loadFileFromBytes(bytes, fileName: fileName);
-
-    // Navigate to reader screen
-    if (mounted) {
-      context.go('/reader');
-      // Clear pending bytes after navigation
-      ref.read(pendingFileBytesProvider.notifier).state = null;
+    if (!mounted || files.isEmpty) return;
+    final id = ++_shareId;
+    try {
+      final source = await _intentHandler.readCard(files.first);
+      if (!mounted || id != _shareId) {
+        await source.release();
+        return;
+      }
+      unawaited(_cachedShare?.release());
+      _cachedShare = source.temporary ? source : null;
+      if (files.length > 1) _notifyShare(multiple: true);
+      ref.read(pendingFileBytesProvider.notifier).state = source.data;
+      appRouter.go(
+        Uri(
+          path: '/reader',
+          queryParameters: {
+            'share': '$id',
+            if (source.path != null) 'path': source.path,
+          },
+        ).toString(),
+      );
+    } on Exception {
+      if (id == _shareId) _notifyShare();
     }
   }
 
@@ -170,6 +180,7 @@ class _StrawHutAppState extends ConsumerState<StrawHutApp>
     final locale = ref.watch(appLocaleProvider);
 
     return MaterialApp.router(
+      scaffoldMessengerKey: _messenger,
       // 应用标题，显示在操作系统任务栏和浏览器标签页
       title: 'StrawHut',
 

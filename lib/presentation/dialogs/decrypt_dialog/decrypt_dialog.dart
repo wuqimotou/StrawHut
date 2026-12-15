@@ -8,14 +8,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:strawhut/app/neumorphic_tokens.dart';
 import 'package:strawhut/core/crypto/crypto_constants.dart';
 import 'package:strawhut/core/crypto/crypto_models/encrypt_result.dart';
-import 'package:strawhut/core/crypto/crypto_service.dart' show CryptoService;
 import 'package:strawhut/core/errors/crypto_exception.dart';
-import 'package:strawhut/core/integrity/integrity_service.dart';
+import 'package:strawhut/core/file_io/card_decryption.dart';
 import 'package:strawhut/core/utils/cancellation_token.dart';
 import 'package:strawhut/core/utils/memory_utils.dart';
 import 'package:strawhut/core/utils/temp_file_manager.dart';
 import 'package:strawhut/data/models/card_meta.dart';
-import 'package:strawhut/data/models/integrity_info.dart';
 import 'package:strawhut/data/models/parsed_straw_file.dart';
 import 'package:strawhut/data/models/straw_file.dart';
 import 'package:strawhut/l10n/l10n.dart';
@@ -32,7 +30,11 @@ import 'package:strawhut/presentation/widgets/neumorphic_icon.dart';
 /// 根据 CryptoException 的 code 精准映射错误提示
 ///
 /// 每个错误码对应独立的用户友好提示，便于精确定位问题。
-String _mapCryptoExceptionToMessage(CryptoException e, AppLocalizations l10n, {required bool isPassphraseMode}) {
+String _mapCryptoExceptionToMessage(
+  CryptoException e,
+  AppLocalizations l10n, {
+  required bool isPassphraseMode,
+}) {
   switch (e.code) {
     // GCM 认证标签校验失败 = 密钥/暗号不匹配
     case 'CHUNK_DECRYPTION_FAILED':
@@ -89,8 +91,7 @@ String _mapCryptoExceptionToMessage(CryptoException e, AppLocalizations l10n, {r
 /// 完整解密流程：
 /// 1. 展示当前卡片的元数据预览
 /// 2. 根据加密模式显示不同输入区域
-/// 3. 点击"解密"按钮
-/// 4. 调用 CryptoService.decrypt() 解密（新接口，返回 DecryptResult）
+/// 4. 调用 decryptCard 统一处理内存与路径解密、校验和失败清理
 /// 5. 调用 IntegrityService.verifyIntegrity() 校验完整性
 /// 6. 解密成功 → 关闭对话框，调用 onDecryptSuccess 回调（传入 DecryptResult）
 /// 7. 解密失败 → 显示错误提示
@@ -122,7 +123,10 @@ class DecryptDialog extends ConsumerStatefulWidget {
     required this.onDecryptSuccess,
     super.key,
     this.strawFilePath,
+    this.scrollController,
   });
+
+  final ScrollController? scrollController;
 
   /// 要解密的 .straw 文件对象（JSON Header 部分）
   final StrawFile strawFile;
@@ -138,8 +142,7 @@ class DecryptDialog extends ConsumerStatefulWidget {
 
   /// .straw 文件路径，用于流式解密大文件
   ///
-  /// 当文件路径可用且文件为大文件（originalPayloadSize > 10MB）时，
-  /// 使用 [CryptoService.decryptStream] 流式解密，避免 OOM。
+  /// 只读头的 .straw 路径或大于 10 MiB 的路径卡片使用流式解密。
   /// 路径不可用时（如 Android Intent 接收的字节数据），使用内存解密。
   final String? strawFilePath;
 
@@ -175,7 +178,7 @@ class DecryptDialog extends ConsumerStatefulWidget {
           expand: false,
           initialChildSize: 0.7,
           maxChildSize: 0.95,
-          builder: (context, scrollController) => _DecryptDialogMobile(
+          builder: (context, scrollController) => DecryptDialog(
             scrollController: scrollController,
             strawFile: strawFile,
             parsedFile: parsedFile,
@@ -295,474 +298,126 @@ class _DecryptDialogState extends ConsumerState<DecryptDialog> {
     _keyInputKey.currentState?.setKey(keyBase64);
   }
 
-  /// 执行解密操作并校验完整性
-  ///
-  /// 统一封装解密+完整性校验逻辑。
-  /// 对于大文件（originalPayloadSize > 10MB）且有文件路径时，使用流式解密避免 OOM。
-  /// 当 chunks 为空（流式头部加载）且文件路径可用时，必须使用流式解密。
-  /// 返回解密成功的结果或 null（如果完整性校验失败）。
-  Future<DecryptResult?> _performDecryptAndVerify(
-    Uint8List keyBytes,
-    CancellationToken cancellationToken,
-  ) async {
-    final cryptoService = ref.read(cryptoServiceProvider);
-    final integrityService = ref.read(integrityServiceProvider);
-
-    // 根据文件次版本号选择解密路径：
-    // - minor=0（v2.0 旧文件）：GCM 无 AAD + 无密钥 SHA-256 完整性校验
-    // - minor=1（v2.1 新文件）：GCM 绑定 AAD + HMAC-SHA256 完整性校验
-    final useV21Security =
-        widget.strawFile.formatVersion.minor == BINARY_FORMAT_MINOR_V21;
-
-    // 判断是否使用流式解密
-    // 条件1：有文件路径（可以流式读取）
-    // 条件2：分块数据为空（流式加载的头部）或文件较大（>10MB）
-    const streamThreshold = 10 * 1024 * 1024; // 10MB
-    final isRawStrawPath =
-        widget.strawFilePath?.toLowerCase().endsWith('.straw') ?? false;
-    final useStream = isRawStrawPath &&
-        (widget.parsedFile.chunks.isEmpty ||
-            widget.strawFile.content.originalPayloadSize > streamThreshold);
-
-    DecryptResult decryptResult;
-
-    // 流式解密时创建 IntegritySink，边读边算哈希，避免 hash 阶段重读文件
-    // 内存解密（useStream=false）不使用 sink，仍走 chunks 路径
-    IntegritySink? integritySink;
-    if (useStream) {
-      final strawFileForSink = StrawFile(
-        formatVersion: widget.strawFile.formatVersion,
-        meta: widget.strawFile.meta,
-        content: widget.strawFile.content,
-        integrity: IntegrityInfo(
-          hash: '',
-          hashAlgorithm: widget.strawFile.integrity.hashAlgorithm,
-        ),
-      );
-      final hmacKey =
-          useV21Security ? cryptoService.deriveHmacKey(keyBytes) : null;
-      integritySink = integrityService.createIntegritySink(
-        strawFileForHash: strawFileForSink,
-        hmacKey: hmacKey,
-      );
-    }
-
-    if (useStream) {
-      // ========== 流式解密：直接写入临时文件，避免 OOM ==========
-      // 安全性：使用 Random.secure 生成的不可预测文件名，防止符号链接劫持
-      final tempPath = await TempFileManager.generateRandomTempPath();
-
-      final streamResult = await cryptoService.decryptStream(
-        strawFilePath: widget.strawFilePath!,
-        key: keyBytes,
-        targetPath: tempPath,
-        chunkSize: widget.strawFile.content.chunkSize,
-        originalPayloadSize: widget.strawFile.content.originalPayloadSize,
-        cancellationToken: cancellationToken,
-        useV21Security: useV21Security,
-        integritySink: integritySink,
-        onProgress: (current, total) {
-          if (total > 0) {
-            _throttledSetProgress(0.05 + (current / total) * 0.85);
-          }
-        },
-      );
-
-      decryptResult = DecryptResult(
-        payloadMetadata: streamResult.payloadMetadata,
-        payloadBytes: Uint8List(0), // 流式解密不返回内存数据
-        decryptedFilePath: tempPath,
-      );
-    } else {
-      // ========== 内存解密 ==========
-      decryptResult = await cryptoService.decrypt(
-        chunks: widget.parsedFile.chunks,
-        key: keyBytes,
-        chunkSize: widget.strawFile.content.chunkSize,
-        originalPayloadSize: widget.strawFile.content.originalPayloadSize,
-        cancellationToken: cancellationToken,
-        useV21Security: useV21Security,
-        onProgress: (current, total) {
-          if (total > 0) {
-            _throttledSetProgress(0.05 + (current / total) * 0.85);
-          }
-        },
-      );
-    }
-
-    // ========== 完整性校验 ==========
-    // v2.1 使用 HMAC-SHA256（带密钥），v2.0 使用无密钥 SHA-256
-    // 重置节流时间戳，确保完整性校验阶段的首次进度更新能通过节流
-    _lastProgressUpdateTime = null;
-    final strawFileForHash = StrawFile(
-      formatVersion: widget.strawFile.formatVersion,
-      meta: widget.strawFile.meta,
-      content: widget.strawFile.content,
-      integrity: IntegrityInfo(
-        hash: '',
-        hashAlgorithm: widget.strawFile.integrity.hashAlgorithm,
-      ),
-    );
-
-    String computedHash;
-    try {
-      if (useStream && integritySink != null) {
-        // 流式解密：边读边算已完成，直接 finalize（瞬间完成）
-        _throttledSetProgress(0.99);
-        computedHash = integritySink.finalize();
-      } else if (useV21Security) {
-        // 内存解密：v2.1 派生 HMAC 密钥并计算 HMAC-SHA256
-        final hmacKey = cryptoService.deriveHmacKey(keyBytes);
-        try {
-          computedHash = await integrityService.computeHmacFromChunks(
-            strawFile: strawFileForHash,
-            chunks: widget.parsedFile.chunks,
-            hmacKey: hmacKey,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(0.9 + (current / total) * 0.09);
-              }
-            },
-          );
-        } finally {
-          MemoryUtils.wipeBytes(hmacKey);
-        }
-      } else {
-        // 内存解密：v2.0 无密钥 SHA-256
-        computedHash = await integrityService.computeHashFromChunks(
-          strawFile: strawFileForHash,
-          chunks: widget.parsedFile.chunks,
-          cancellationToken: cancellationToken,
-          onProgress: (current, total) {
-            if (total > 0) {
-              _throttledSetProgress(0.9 + (current / total) * 0.09);
-            }
-          },
-        );
-      }
-      cancellationToken.throwIfCancelled();
-      // 哈希计算完成，进入比对阶段，触发节流逃生通道（progress >= 1.0）
-      _throttledSetProgress(1);
-    } on Exception {
-      if (decryptResult.decryptedFilePath != null) {
-        await TempFileManager.deleteTempFile(decryptResult.decryptedFilePath!);
-      }
-      rethrow;
-    }
-
-    final isIntegrityValid = computedHash == widget.strawFile.integrity.hash;
-
-    if (!isIntegrityValid) {
-      // 清理临时文件
-      if (decryptResult.decryptedFilePath != null) {
-        await TempFileManager.deleteTempFile(decryptResult.decryptedFilePath!);
-      }
-      // 清理敏感数据
-      MemoryUtils.wipeBytes(keyBytes);
-      cryptoService.clearSensitiveData();
-      return null; // 完整性校验失败
-    }
-
-    return decryptResult;
-  }
-
-  /// 处理解密流程
-  ///
-  /// 完整的解密流程：
-  /// 1. 根据加密模式获取密钥/暗号
-  /// 2. 将密钥解码或从暗号派生密钥
-  /// 3. 调用 CryptoService.decrypt() 解密（新接口）
-  /// 4. 调用 IntegrityService.verifyIntegrity() 校验完整性
-  /// 5. 解密成功 → 清理敏感数据 → 关闭对话框 → 调用成功回调（传入 DecryptResult）
-  /// 6. 解密失败 → 显示错误提示
   Future<void> _handleDecrypt() async {
+    if (_isLoading) return;
     final l10n = AppLocalizations.of(context)!;
+    final passphrase = _passphraseInputKey.currentState?.passphrase;
+    final entry = _passphraseInputKey.currentState?.selectedEntryId;
+    final negotiated = _isNegotiatedMode;
+    if (negotiated
+        ? (passphrase?.isEmpty ?? true)
+        : (_currentKey?.isEmpty ?? true)) {
+      setState(
+        () => _errorMessage =
+            negotiated ? l10n.decryptPassphraseRequired : l10n.errKeyRequired,
+      );
+      return;
+    }
 
-    if (_isNegotiatedMode) {
-      // 协商密钥模式：验证暗号是否已输入
-      final passphrase = _passphraseInputKey.currentState?.passphrase;
-      final selectedEntryId = _passphraseInputKey.currentState?.selectedEntryId;
-      if (passphrase == null || passphrase.isEmpty) {
-        setState(() {
-          _errorMessage = l10n.decryptPassphraseRequired;
-        });
-        return;
-      }
-
-      final cancellationToken = CancellationToken();
-      _cancellationToken = cancellationToken;
-      setState(() {
-        _isLoading = true;
-        _isCancelling = false;
-        _decryptProgress = 0.0;
-        _errorMessage = null;
-      });
-
-      Uint8List? keyBytes;
-      try {
-        // ========== 步骤 1：获取服务实例 ==========
-        final cryptoService = ref.read(cryptoServiceProvider);
-
-        // ========== 步骤 2：从暗号派生密钥 ==========
-        // 读取 salt 和 kdfIterations
-        final saltBase64 = widget.strawFile.content.saltBase64;
-        final kdfIterations = widget.strawFile.content.kdfIterations;
-
-        if (saltBase64 == null || kdfIterations == null) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidFileFormat;
-          });
+    final token = CancellationToken();
+    _cancellationToken = token;
+    final crypto = ref.read(cryptoServiceProvider);
+    final integrity = ref.read(integrityServiceProvider);
+    setState(() {
+      _isLoading = true;
+      _isCancelling = false;
+      _errorMessage = null;
+      _lastProgressUpdateTime = null;
+      _decryptProgress = 0;
+    });
+    Uint8List? key;
+    try {
+      if (negotiated) {
+        final content = widget.strawFile.content;
+        if (content.saltBase64 == null || content.kdfIterations == null) {
+          _errorMessage = l10n.errInvalidFileFormat;
           return;
         }
-
-        final Uint8List salt;
-        try {
-          salt = base64Decode(saltBase64);
-        } on FormatException {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidSaltLength;
-          });
-          return;
-        }
-
-        // 使用 PBKDF2 从暗号派生密钥
-        keyBytes = await cryptoService.deriveKeyFromPassphrase(
-          passphrase: passphrase,
+        final salt = base64Decode(content.saltBase64!);
+        key = await crypto.deriveKeyFromPassphrase(
+          passphrase: passphrase!,
           salt: salt,
-          iterations: kdfIterations,
-          cancellationToken: cancellationToken,
+          iterations: content.kdfIterations!,
+          cancellationToken: token,
         );
-
-        // ========== 步骤 3：执行解密 + 完整性校验 ==========
-        final decryptResult = await _performDecryptAndVerify(
-          keyBytes,
-          cancellationToken,
-        );
-
-        if (decryptResult == null) {
-          // 完整性校验失败
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.integrityError;
-          });
+      } else {
+        key = base64Decode(_currentKey!);
+        if (key.length != KEY_LENGTH_BYTES) {
+          _errorMessage = l10n.errInvalidKeyLength;
           return;
         }
-
-        // ========== 步骤 4：解密成功，清理敏感数据 ==========
-        MemoryUtils.wipeBytes(keyBytes);
-        keyBytes = null;
-        cryptoService.clearSensitiveData();
-
-        // 清除暗号输入框中的敏感内容
-        _passphraseInputKey.currentState?.clear();
-
-        // 立即调用成功回调并关闭对话框，避免后续异步操作（markUsed /
-        // AddPassphraseDialog）导致 UI 卡在"校验中..."状态
-        final shouldSavePassphrase = _savePassphrase;
-        final passphraseToSave = passphrase;
-        final entryIdToMark = selectedEntryId;
-        final vaultService = entryIdToMark != null
-            ? ref.read(passphraseVaultServiceProvider)
-            : null;
-        // 捕获根 Navigator，用于对话框关闭后显示 AddPassphraseDialog
-        // ignore: use_build_context_synchronously
-        final rootNavigator = Navigator.of(context, rootNavigator: true);
-
-        if (mounted) {
-          // 先关闭对话框/BottomSheet，再在下一帧执行成功回调。
-          // 关键：在 pop 之前重置 _isLoading，否则 PopScope.canPop 仍为 false，
-          // 会导致 Navigator.pop 被 PopScope 拦截，BottomSheet/Dialog 卡在
-          // "校验中..."状态无法关闭。
-          // 之后再用 addPostFrameCallback 在下一帧执行回调，避免与
-          // ReaderScreen 的 setState 重建在同一帧发生。
-          final callback = widget.onDecryptSuccess;
-          setState(() {
-            _isLoading = false;
-          });
-          Navigator.pop(context);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            callback(decryptResult);
-          });
-        }
-
-        // ========== 对话框关闭后的后置操作 ==========
-        // 这些操作不再阻塞对话框关闭，避免 UI 卡在"校验中..."状态
-
-        // 更新保险库使用计数
-        if (vaultService != null && entryIdToMark != null) {
-          try {
-            await vaultService.markUsed(entryIdToMark);
-          } on Exception {
-            // 使用统计失败不应影响解密成功
-          }
-        }
-
-        // 弹出保存暗号对话框（使用根 Navigator 的 context）
-        if (shouldSavePassphrase && rootNavigator.mounted) {
-          await AddPassphraseDialog.show(
-            rootNavigator.context,
-            initialPassphrase: passphraseToSave,
-          );
-        }
-      } on OperationCancelledException {
-        if (mounted && !_isCancelling) {
-          Navigator.pop(context);
-        }
-      } on CryptoException catch (e) {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = _mapCryptoExceptionToMessage(e, l10n, isPassphraseMode: true);
-        });
-      } on Exception {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = l10n.errDecryptGeneric;
-        });
-      } finally {
-        // 确保密钥字节被清理（即使发生异常）
-        if (keyBytes != null) {
-          MemoryUtils.wipeBytes(keyBytes);
-          keyBytes = null;
-        }
-        if (identical(_cancellationToken, cancellationToken)) {
-          _cancellationToken = null;
-        }
       }
-    } else {
-      // 随机密钥模式：使用 Base64 密钥解密
-      // 验证是否已输入密钥
-      if (_currentKey == null || _currentKey!.isEmpty) {
-        setState(() {
-          _errorMessage = l10n.errKeyRequired;
-        });
+      final result = await decryptCard(
+        crypto: crypto,
+        integrity: integrity,
+        parsed: widget.parsedFile,
+        path: widget.strawFilePath,
+        key: key,
+        token: token,
+        progress: _throttledSetProgress,
+      );
+      MemoryUtils.wipeBytes(key);
+      key = null;
+      if (result == null) {
+        _errorMessage = l10n.integrityError;
         return;
       }
-
-      final cancellationToken = CancellationToken();
-      _cancellationToken = cancellationToken;
-      setState(() {
-        _isLoading = true;
-        _isCancelling = false;
-        _decryptProgress = 0.0;
-        _errorMessage = null;
-      });
-
-      Uint8List? keyBytes;
-      try {
-        // ========== 步骤 1：获取服务实例 ==========
-        final cryptoService = ref.read(cryptoServiceProvider);
-
-        // ========== 步骤 2：将 Base64 密钥解码为字节数组 ==========
-        final Uint8List decodedKey;
+      if (!mounted ||
+          token.isCancelled ||
+          !(ModalRoute.of(context)?.isCurrent ?? false)) {
+        if (result.decryptedFilePath != null) {
+          await TempFileManager.deleteTempFile(result.decryptedFilePath!);
+        }
+        return;
+      }
+      final savePassphrase = negotiated && _savePassphrase;
+      final vault =
+          entry == null ? null : ref.read(passphraseVaultServiceProvider);
+      final root = Navigator.of(context, rootNavigator: true);
+      final callback = widget.onDecryptSuccess;
+      _keyInputKey.currentState?.clear();
+      _passphraseInputKey.currentState?.clear();
+      Navigator.pop(context);
+      WidgetsBinding.instance.addPostFrameCallback((_) => callback(result));
+      if (vault != null && entry != null) {
         try {
-          decodedKey = base64Decode(_currentKey!);
-        } on FormatException {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidKeyFormat;
-          });
-          return;
+          await vault.markUsed(entry);
+        } on Exception {
+          // 暗号使用记录失败不影响已验证的内容。
         }
-
-        // 验证密钥长度是否为 32 字节
-        if (decodedKey.length != KEY_LENGTH_BYTES) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidKeyLength;
-          });
-          MemoryUtils.wipeBytes(decodedKey);
-          return;
-        }
-
-        keyBytes = decodedKey;
-
-        // ========== 步骤 3：执行解密 + 完整性校验 ==========
-        final decryptResult = await _performDecryptAndVerify(
-          keyBytes,
-          cancellationToken,
+      }
+      if (savePassphrase && root.mounted) {
+        await AddPassphraseDialog.show(
+          root.context,
+          initialPassphrase: passphrase,
         );
-
-        if (decryptResult == null) {
-          // 完整性校验失败
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.integrityError;
-          });
-          return;
-        }
-
-        // ========== 步骤 4：解密成功，清理敏感数据 ==========
-        MemoryUtils.wipeBytes(keyBytes);
-        keyBytes = null;
-        cryptoService.clearSensitiveData();
-
-        // 清除密钥输入框中的敏感内容
-        _keyInputKey.currentState?.clear();
-
-        // 调用成功回调，传入 DecryptResult
-        cancellationToken.throwIfCancelled();
-        if (mounted) {
-          // 先关闭对话框/BottomSheet，再在下一帧执行成功回调。
-          // 关键：在 pop 之前重置 _isLoading，否则 PopScope.canPop 仍为 false，
-          // 会导致 Navigator.pop 被 PopScope 拦截，BottomSheet/Dialog 卡在
-          // "校验中..."状态无法关闭。
-          // 之后再用 addPostFrameCallback 在下一帧执行回调，避免与
-          // ReaderScreen 的 setState 重建在同一帧发生。
-          final callback = widget.onDecryptSuccess;
-          setState(() {
-            _isLoading = false;
-          });
-          Navigator.pop(context);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            callback(decryptResult);
-          });
-        }
-      } on OperationCancelledException {
-        if (mounted && !_isCancelling) {
-          Navigator.pop(context);
-        }
-      } on CryptoException catch (e) {
-        if (!mounted || cancellationToken.isCancelled) return;
+      }
+    } on OperationCancelledException {
+      if (mounted && !_isCancelling) Navigator.pop(context);
+    } on FormatException {
+      _errorMessage =
+          negotiated ? l10n.errInvalidSaltLength : l10n.errInvalidKeyFormat;
+    } on CryptoException catch (e) {
+      _errorMessage =
+          _mapCryptoExceptionToMessage(e, l10n, isPassphraseMode: negotiated);
+    } on Exception {
+      _errorMessage = l10n.errDecryptGeneric;
+    } finally {
+      if (key != null) MemoryUtils.wipeBytes(key);
+      crypto.clearSensitiveData();
+      _cancellationToken = null;
+      if (mounted) {
         setState(() {
           _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = _mapCryptoExceptionToMessage(e, l10n, isPassphraseMode: false);
+          _decryptProgress = 0;
         });
-      } on Exception {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = l10n.errDecryptGeneric;
-        });
-      } finally {
-        // 确保密钥字节被清理（即使发生异常）
-        if (keyBytes != null) {
-          MemoryUtils.wipeBytes(keyBytes);
-          keyBytes = null;
-        }
-        if (identical(_cancellationToken, cancellationToken)) {
-          _cancellationToken = null;
-        }
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.scrollController != null) return _buildMobile(context);
     final l10n = AppLocalizations.of(context)!;
     final tokens = NeumorphicTokens.ofContext(context);
     final meta = widget.strawFile.meta;
@@ -1093,537 +748,8 @@ class _DecryptDialogState extends ConsumerState<DecryptDialog> {
       return isoDate;
     }
   }
-}
 
-/// Mobile bottom sheet version of the Decrypt Dialog for Android.
-///
-/// Uses DraggableScrollableSheet inside a showModalBottomSheet, providing:
-/// - Draggable bottom sheet that can expand up to 95% of screen height
-/// - Scrollable content area
-/// - Minimum 48dp touch targets
-/// - Keyboard-aware layout
-class _DecryptDialogMobile extends ConsumerStatefulWidget {
-  const _DecryptDialogMobile({
-    required this.scrollController,
-    required this.strawFile,
-    required this.parsedFile,
-    required this.onDecryptSuccess,
-    this.strawFilePath,
-  });
-
-  final ScrollController scrollController;
-  final StrawFile strawFile;
-  final ParsedStrawFile parsedFile;
-  final void Function(DecryptResult result) onDecryptSuccess;
-  final String? strawFilePath;
-
-  @override
-  ConsumerState<_DecryptDialogMobile> createState() =>
-      _DecryptDialogMobileState();
-}
-
-class _DecryptDialogMobileState extends ConsumerState<_DecryptDialogMobile> {
-  final _keyInputKey = GlobalKey<KeyInputState>();
-  final _passphraseInputKey = GlobalKey<PassphraseDecryptInputState>();
-
-  bool _isLoading = false;
-  bool _isCancelling = false;
-  double _decryptProgress = 0;
-  String? _errorMessage;
-  String? _currentKey;
-  bool _savePassphrase = false;
-  bool _usingVaultPassphrase = false;
-  CancellationToken? _cancellationToken;
-
-  /// 进度回调 throttle：上一次 setState 时间，避免每块都触发 UI 重绘
-  DateTime? _lastProgressUpdateTime;
-
-  /// 节流式更新进度：每 100ms 或进度到达阶段边界时刷新 UI
-  void _throttledSetProgress(double progress) {
-    if (!mounted) return;
-    final now = DateTime.now();
-    final shouldUpdate = _lastProgressUpdateTime == null ||
-        now.difference(_lastProgressUpdateTime!) >=
-            const Duration(milliseconds: 100) ||
-        progress >= 1.0;
-    if (shouldUpdate) {
-      _lastProgressUpdateTime = now;
-      setState(() {
-        _decryptProgress = progress;
-      });
-    }
-  }
-
-  bool get _isNegotiatedMode => widget.strawFile.content.kdfAlgorithm != null;
-
-  @override
-  void dispose() {
-    _cancellationToken?.cancel();
-    super.dispose();
-  }
-
-  void _handleCancel() {
-    if (!_isLoading) {
-      Navigator.pop(context);
-      return;
-    }
-    if (_isCancelling) return;
-    _isCancelling = true;
-    _cancellationToken?.cancel();
-    Navigator.pop(context);
-  }
-
-  void _onKeyChanged(String? key) {
-    setState(() {
-      _currentKey = key;
-    });
-  }
-
-  void _onKeyFileLoaded(String keyBase64) {
-    setState(() {
-      _currentKey = keyBase64;
-      _errorMessage = null;
-    });
-    _keyInputKey.currentState?.setKey(keyBase64);
-  }
-
-  /// 执行解密操作并校验完整性
-  ///
-  /// 对于大文件（originalPayloadSize > 10MB）且有文件路径时，使用流式解密避免 OOM。
-  /// 当 chunks 为空（流式头部加载）且文件路径可用时，必须使用流式解密。
-  ///
-  /// 根据文件次版本号选择解密+完整性校验路径：
-  /// - minor=0（v2.0 旧文件）：GCM 无 AAD + 无密钥 SHA-256
-  /// - minor=1（v2.1 新文件）：GCM 绑定 AAD + HMAC-SHA256
-  Future<DecryptResult?> _performDecryptAndVerify(
-    Uint8List keyBytes,
-    CancellationToken cancellationToken,
-  ) async {
-    final cryptoService = ref.read(cryptoServiceProvider);
-    final integrityService = ref.read(integrityServiceProvider);
-
-    // 根据文件次版本号选择解密路径
-    final useV21Security =
-        widget.strawFile.formatVersion.minor == BINARY_FORMAT_MINOR_V21;
-
-    // 判断是否使用流式解密
-    // 条件1：有文件路径（可以流式读取）
-    // 条件2：分块数据为空（流式加载的头部）或文件较大（>10MB）
-    const streamThreshold = 10 * 1024 * 1024; // 10MB
-    final isRawStrawPath =
-        widget.strawFilePath?.toLowerCase().endsWith('.straw') ?? false;
-    final useStream = isRawStrawPath &&
-        (widget.parsedFile.chunks.isEmpty ||
-            widget.strawFile.content.originalPayloadSize > streamThreshold);
-
-    DecryptResult decryptResult;
-
-    // 流式解密时创建 IntegritySink，边读边算哈希，避免 hash 阶段重读文件
-    // 内存解密（useStream=false）不使用 sink，仍走 chunks 路径
-    IntegritySink? integritySink;
-    if (useStream) {
-      final strawFileForSink = StrawFile(
-        formatVersion: widget.strawFile.formatVersion,
-        meta: widget.strawFile.meta,
-        content: widget.strawFile.content,
-        integrity: IntegrityInfo(
-          hash: '',
-          hashAlgorithm: widget.strawFile.integrity.hashAlgorithm,
-        ),
-      );
-      final hmacKey =
-          useV21Security ? cryptoService.deriveHmacKey(keyBytes) : null;
-      integritySink = integrityService.createIntegritySink(
-        strawFileForHash: strawFileForSink,
-        hmacKey: hmacKey,
-      );
-    }
-
-    if (useStream) {
-      // ========== 流式解密：直接写入临时文件，避免 OOM ==========
-      // 安全性：使用 Random.secure 生成的不可预测文件名，防止符号链接劫持
-      final tempPath = await TempFileManager.generateRandomTempPath();
-
-      final streamResult = await cryptoService.decryptStream(
-        strawFilePath: widget.strawFilePath!,
-        key: keyBytes,
-        targetPath: tempPath,
-        chunkSize: widget.strawFile.content.chunkSize,
-        originalPayloadSize: widget.strawFile.content.originalPayloadSize,
-        cancellationToken: cancellationToken,
-        useV21Security: useV21Security,
-        integritySink: integritySink,
-        onProgress: (current, total) {
-          if (total > 0) {
-            _throttledSetProgress(0.05 + (current / total) * 0.85);
-          }
-        },
-      );
-
-      decryptResult = DecryptResult(
-        payloadMetadata: streamResult.payloadMetadata,
-        payloadBytes: Uint8List(0), // 流式解密不返回内存数据
-        decryptedFilePath: tempPath,
-      );
-    } else {
-      // ========== 内存解密 ==========
-      decryptResult = await cryptoService.decrypt(
-        chunks: widget.parsedFile.chunks,
-        key: keyBytes,
-        chunkSize: widget.strawFile.content.chunkSize,
-        originalPayloadSize: widget.strawFile.content.originalPayloadSize,
-        cancellationToken: cancellationToken,
-        useV21Security: useV21Security,
-        onProgress: (current, total) {
-          if (total > 0) {
-            _throttledSetProgress(0.05 + (current / total) * 0.85);
-          }
-        },
-      );
-    }
-
-    // ========== 完整性校验 ==========
-    // v2.1 使用 HMAC-SHA256（带密钥），v2.0 使用无密钥 SHA-256
-    // 重置节流时间戳，确保完整性校验阶段的首次进度更新能通过节流
-    _lastProgressUpdateTime = null;
-    final strawFileForHash = StrawFile(
-      formatVersion: widget.strawFile.formatVersion,
-      meta: widget.strawFile.meta,
-      content: widget.strawFile.content,
-      integrity: IntegrityInfo(
-        hash: '',
-        hashAlgorithm: widget.strawFile.integrity.hashAlgorithm,
-      ),
-    );
-
-    String computedHash;
-    try {
-      if (useStream && integritySink != null) {
-        // 流式解密：边读边算已完成，直接 finalize（瞬间完成）
-        _throttledSetProgress(0.99);
-        computedHash = integritySink.finalize();
-      } else if (useV21Security) {
-        // 内存解密：v2.1 派生 HMAC 密钥并计算 HMAC-SHA256
-        final hmacKey = cryptoService.deriveHmacKey(keyBytes);
-        try {
-          computedHash = await integrityService.computeHmacFromChunks(
-            strawFile: strawFileForHash,
-            chunks: widget.parsedFile.chunks,
-            hmacKey: hmacKey,
-            cancellationToken: cancellationToken,
-            onProgress: (current, total) {
-              if (total > 0) {
-                _throttledSetProgress(0.9 + (current / total) * 0.09);
-              }
-            },
-          );
-        } finally {
-          MemoryUtils.wipeBytes(hmacKey);
-        }
-      } else {
-        // 内存解密：v2.0 无密钥 SHA-256
-        computedHash = await integrityService.computeHashFromChunks(
-          strawFile: strawFileForHash,
-          chunks: widget.parsedFile.chunks,
-          cancellationToken: cancellationToken,
-          onProgress: (current, total) {
-            if (total > 0) {
-              _throttledSetProgress(0.9 + (current / total) * 0.09);
-            }
-          },
-        );
-      }
-      cancellationToken.throwIfCancelled();
-      // 哈希计算完成，进入比对阶段，触发节流逃生通道（progress >= 1.0）
-      _throttledSetProgress(1);
-    } on Exception {
-      if (decryptResult.decryptedFilePath != null) {
-        await TempFileManager.deleteTempFile(decryptResult.decryptedFilePath!);
-      }
-      rethrow;
-    }
-
-    final isIntegrityValid = computedHash == widget.strawFile.integrity.hash;
-
-    if (!isIntegrityValid) {
-      // 清理临时文件
-      if (decryptResult.decryptedFilePath != null) {
-        await TempFileManager.deleteTempFile(decryptResult.decryptedFilePath!);
-      }
-      MemoryUtils.wipeBytes(keyBytes);
-      cryptoService.clearSensitiveData();
-      return null;
-    }
-
-    return decryptResult;
-  }
-
-  Future<void> _handleDecrypt() async {
-    final l10n = AppLocalizations.of(context)!;
-
-    if (_isNegotiatedMode) {
-      final passphrase = _passphraseInputKey.currentState?.passphrase;
-      final selectedEntryId = _passphraseInputKey.currentState?.selectedEntryId;
-      if (passphrase == null || passphrase.isEmpty) {
-        setState(() {
-          _errorMessage = l10n.decryptPassphraseRequired;
-        });
-        return;
-      }
-
-      final cancellationToken = CancellationToken();
-      _cancellationToken = cancellationToken;
-      setState(() {
-        _isLoading = true;
-        _isCancelling = false;
-        _decryptProgress = 0.0;
-        _errorMessage = null;
-      });
-
-      Uint8List? keyBytes;
-      try {
-        final cryptoService = ref.read(cryptoServiceProvider);
-
-        final saltBase64 = widget.strawFile.content.saltBase64;
-        final kdfIterations = widget.strawFile.content.kdfIterations;
-
-        if (saltBase64 == null || kdfIterations == null) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidFileFormat;
-          });
-          return;
-        }
-
-        final Uint8List salt;
-        try {
-          salt = base64Decode(saltBase64);
-        } on FormatException {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidSaltLength;
-          });
-          return;
-        }
-
-        keyBytes = await cryptoService.deriveKeyFromPassphrase(
-          passphrase: passphrase,
-          salt: salt,
-          iterations: kdfIterations,
-          cancellationToken: cancellationToken,
-        );
-
-        final decryptResult = await _performDecryptAndVerify(
-          keyBytes,
-          cancellationToken,
-        );
-
-        if (decryptResult == null) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.integrityError;
-          });
-          return;
-        }
-
-        MemoryUtils.wipeBytes(keyBytes);
-        keyBytes = null;
-        cryptoService.clearSensitiveData();
-
-        _passphraseInputKey.currentState?.clear();
-
-        // 立即调用成功回调并关闭对话框，避免后续异步操作（markUsed /
-        // AddPassphraseDialog）导致 UI 卡在"校验中..."状态
-        final shouldSavePassphrase = _savePassphrase;
-        final passphraseToSave = passphrase;
-        final entryIdToMark = selectedEntryId;
-        final vaultService = entryIdToMark != null
-            ? ref.read(passphraseVaultServiceProvider)
-            : null;
-        // 捕获根 Navigator，用于对话框关闭后显示 AddPassphraseDialog
-        // ignore: use_build_context_synchronously
-        final rootNavigator = Navigator.of(context, rootNavigator: true);
-
-        if (mounted) {
-          // 先关闭对话框/BottomSheet，再在下一帧执行成功回调。
-          // 关键：在 pop 之前重置 _isLoading，否则 PopScope.canPop 仍为 false，
-          // 会导致 Navigator.pop 被 PopScope 拦截，BottomSheet/Dialog 卡在
-          // "校验中..."状态无法关闭。
-          // 之后再用 addPostFrameCallback 在下一帧执行回调，避免与
-          // ReaderScreen 的 setState 重建在同一帧发生。
-          final callback = widget.onDecryptSuccess;
-          setState(() {
-            _isLoading = false;
-          });
-          Navigator.pop(context);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            callback(decryptResult);
-          });
-        }
-
-        // ========== 对话框关闭后的后置操作 ==========
-        // 这些操作不再阻塞对话框关闭，避免 UI 卡在"校验中..."状态
-
-        // 更新保险库使用计数
-        if (vaultService != null && entryIdToMark != null) {
-          try {
-            await vaultService.markUsed(entryIdToMark);
-          } on Exception {
-            // 使用统计失败不应影响解密成功
-          }
-        }
-
-        // 弹出保存暗号对话框（使用根 Navigator 的 context）
-        if (shouldSavePassphrase && rootNavigator.mounted) {
-          await AddPassphraseDialog.show(
-            rootNavigator.context,
-            initialPassphrase: passphraseToSave,
-          );
-        }
-      } on OperationCancelledException {
-        if (mounted && !_isCancelling) {
-          Navigator.pop(context);
-        }
-      } on CryptoException catch (e) {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = _mapCryptoExceptionToMessage(e, l10n, isPassphraseMode: true);
-        });
-      } on Exception {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = l10n.errDecryptGeneric;
-        });
-      } finally {
-        if (keyBytes != null) {
-          MemoryUtils.wipeBytes(keyBytes);
-          keyBytes = null;
-        }
-        if (identical(_cancellationToken, cancellationToken)) {
-          _cancellationToken = null;
-        }
-      }
-    } else {
-      if (_currentKey == null || _currentKey!.isEmpty) {
-        setState(() {
-          _errorMessage = l10n.errKeyRequired;
-        });
-        return;
-      }
-
-      final cancellationToken = CancellationToken();
-      _cancellationToken = cancellationToken;
-      setState(() {
-        _isLoading = true;
-        _isCancelling = false;
-        _decryptProgress = 0.0;
-        _errorMessage = null;
-      });
-
-      Uint8List? keyBytes;
-      try {
-        final cryptoService = ref.read(cryptoServiceProvider);
-
-        final Uint8List decodedKey;
-        try {
-          decodedKey = base64Decode(_currentKey!);
-        } on FormatException {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidKeyFormat;
-          });
-          return;
-        }
-
-        if (decodedKey.length != KEY_LENGTH_BYTES) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.errInvalidKeyLength;
-          });
-          MemoryUtils.wipeBytes(decodedKey);
-          return;
-        }
-
-        keyBytes = decodedKey;
-
-        final decryptResult = await _performDecryptAndVerify(
-          keyBytes,
-          cancellationToken,
-        );
-
-        if (decryptResult == null) {
-          setState(() {
-            _isLoading = false;
-            _decryptProgress = 0.0;
-            _errorMessage = l10n.integrityError;
-          });
-          return;
-        }
-
-        MemoryUtils.wipeBytes(keyBytes);
-        keyBytes = null;
-        cryptoService.clearSensitiveData();
-
-        _keyInputKey.currentState?.clear();
-
-        cancellationToken.throwIfCancelled();
-        if (mounted) {
-          // 先关闭对话框/BottomSheet，再在下一帧执行成功回调。
-          // 关键：在 pop 之前重置 _isLoading，否则 PopScope.canPop 仍为 false，
-          // 会导致 Navigator.pop 被 PopScope 拦截，BottomSheet/Dialog 卡在
-          // "校验中..."状态无法关闭。
-          // 之后再用 addPostFrameCallback 在下一帧执行回调，避免与
-          // ReaderScreen 的 setState 重建在同一帧发生。
-          final callback = widget.onDecryptSuccess;
-          setState(() {
-            _isLoading = false;
-          });
-          Navigator.pop(context);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            callback(decryptResult);
-          });
-        }
-      } on OperationCancelledException {
-        if (mounted && !_isCancelling) {
-          Navigator.pop(context);
-        }
-      } on CryptoException catch (e) {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = _mapCryptoExceptionToMessage(e, l10n, isPassphraseMode: false);
-        });
-      } on Exception {
-        if (!mounted || cancellationToken.isCancelled) return;
-        setState(() {
-          _isLoading = false;
-          _decryptProgress = 0.0;
-          _errorMessage = l10n.errDecryptGeneric;
-        });
-      } finally {
-        if (keyBytes != null) {
-          MemoryUtils.wipeBytes(keyBytes);
-          keyBytes = null;
-        }
-        if (identical(_cancellationToken, cancellationToken)) {
-          _cancellationToken = null;
-        }
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildMobile(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final tokens = NeumorphicTokens.ofContext(context);
     final meta = widget.strawFile.meta;
@@ -1681,7 +807,7 @@ class _DecryptDialogMobileState extends ConsumerState<_DecryptDialogMobile> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     // Meta preview
-                    _buildMetaPreview(meta),
+                    _buildMobileMetaPreview(meta),
                     Divider(
                       height: tokens.spaceLg,
                       color: tokens.divider,
@@ -1805,7 +931,7 @@ class _DecryptDialogMobileState extends ConsumerState<_DecryptDialogMobile> {
     );
   }
 
-  Widget _buildMetaPreview(CardMeta meta) {
+  Widget _buildMobileMetaPreview(CardMeta meta) {
     final tokens = NeumorphicTokens.ofContext(context);
     return NeumorphicContainer(
       shape: NeumorphicShape.flat,
@@ -1928,16 +1054,5 @@ class _DecryptDialogMobileState extends ConsumerState<_DecryptDialogMobile> {
         ],
       ),
     );
-  }
-
-  String _formatDate(String isoDate) {
-    try {
-      final dateTime = DateTime.parse(isoDate).toLocal();
-      return '${dateTime.year}-'
-          '${dateTime.month.toString().padLeft(2, '0')}-'
-          '${dateTime.day.toString().padLeft(2, '0')}';
-    } on Exception {
-      return isoDate;
-    }
   }
 }
