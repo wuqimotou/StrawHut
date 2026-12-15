@@ -1,6 +1,6 @@
 # StrawHut Code Wiki
 
-> 2026-12-14 核对 · 应用 `1.3.0+7` · [用户指南](README.md) · [项目分析与实测记录](project-analysis/README.md)
+> 2026-12-15 核对 · 应用 `1.4.0+8` · [用户指南](README.md) · [项目分析与实测记录](project-analysis/README.md)
 
 ---
 
@@ -46,7 +46,7 @@ StrawHut 用 Flutter 在 Windows 和 Android 上创建、保存、打开加密�
 
 ### 版本号
 
-- 当前版本: `1.3.0+7`
+- 当前版本: `1.4.0+8`
 - 文件格式版本: `.straw v2.1.0`（二进制容器格式，v2.1 增强容器认证）
 - 密钥文件版本 `1.0.0`。二进制 v2.0 按原版本校验，旧 JSON 可另存为 v2.1 副本，详见[回归测试](project-analysis/05-findings.md)。
 ---
@@ -759,7 +759,6 @@ Offset       Size       Content
 |------|------|
 | `flutter_test` | Flutter 官方测试框架 |
 | `mocktail` | Mock 对象生成（替代 mockito，无需代码生成） |
-| `integration_test` | 集成测试（预留） |
 
 ### 测试分类与覆盖
 

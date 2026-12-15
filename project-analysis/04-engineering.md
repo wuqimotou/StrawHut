@@ -34,12 +34,12 @@
 
 ### Android
 
-- [Gradle 应用配置](../android/app/build.gradle.kts) 使用 Java/Kotlin 17。对调试 APK 执行 `aapt dump badging`，确认包名 `com.strawhut.strawhut`、版本 `1.3.0+7`、minSdk 24、targetSdk 34、compileSdk 36。打包清单含 `VIEW`、`SEND`、`SEND_MULTIPLE` 及 `application/octet-stream` 声明。
+- [Gradle 应用配置](../android/app/build.gradle.kts) 使用 Java/Kotlin 17。对分架构 Release APK 执行 `aapt dump badging`，确认包名 `com.strawhut.strawhut`、版本 `1.4.0+8`、minSdk 24、targetSdk 34、compileSdk 36。打包清单含 `VIEW`、`SEND`、`SEND_MULTIPLE` 及 `application/octet-stream` 声明。
 - [插件配置](../android/settings.gradle.kts) 包含 AGP 8.11.1、Kotlin 2.2.20 与 Maven 镜像，[Gradle Wrapper](../android/gradle/wrapper/gradle-wrapper.properties) 使用 8.14 镜像地址。Flutter 依赖离线可用不代表 Android 构建依赖已缓存。
 - [MainActivity](../android/app/src/main/kotlin/com/strawhut/strawhut/MainActivity.kt) 注册 [CryptoPlugin](../android/app/src/main/kotlin/com/strawhut/strawhut/CryptoPlugin.kt) 和文件保存通道。前者与 [MethodChannelCryptoChannel](../lib/core/crypto/native/method_channel_crypto_channel.dart) 通过 `com.strawhut.crypto` 通信。后者与 [AndroidFileSaver](../lib/core/platform/android_file_saver.dart) 使用 `com.strawhut.strawhut/file_saver`。 后者还通过 `readSharedContent` 在后台线程读取 `content://`。 `copyToStorage` 在原生线程从路径分段复制。
 - [FileSelectionService](../lib/core/file_io/file_selection_service.dart) 按 MIME 类型分派媒体文件，普通文档和卡片优先走 Downloads，并保留平台目录回退。界面返回的目录提示可能只是逻辑位置，验收时应从系统文件管理器确认结果。
 - [主清单](../android/app/src/main/AndroidManifest.xml) 声明 VIEW、SEND 和部分 SEND_MULTIPLE 过滤器。需独立检验系统是否显示入口、插件是否给出本地路径、阅读器能否消费。
-- release 开启代码和资源压缩，签名配置引用 `debug`。对外分发前应确认预期发布身份、版本号和旧包升级结果。本次未签名或发布任何产物。
+- release 开启代码和资源压缩，签名配置引用 `debug`。对外分发前应确认预期发布身份、版本号和旧包升级结果。v1.4.0 延续 v1.3.1 的 Android Debug 签名。
 
 ### Windows
 
@@ -53,11 +53,12 @@
 flutter --no-version-check pub get --offline --enforce-lockfile
 flutter --no-version-check analyze --no-pub
 flutter --no-version-check test --no-pub -r expanded
-flutter --no-version-check build apk --debug --no-pub
+flutter --no-version-check build apk --release --split-per-abi --no-pub
+flutter --no-version-check build windows --release --no-pub
 ```
 
 - 静态分析输出 `No issues found!`。规则继承 `very_good_analysis` 并排除 `lib/l10n/generated/**`。
-- 共 1,298 项测试通过，覆盖教程、旧卡兼容、分享导航、分块写入和双端发布。Android 调试 APK 构建成功。未采集行覆盖率。
+- 共 1,298 项测试通过，覆盖教程、旧卡兼容、分享导航、分块写入和双端发布。未采集行覆盖率。
 - 首次安装若没有依赖缓存，可去掉 `--offline` 并保留 `--enforce-lockfile`。后续诊断先确认依赖与 SDK，再比较业务结果。
 - [中文 ARB](../lib/l10n/arb/app_zh.arb) 与 [英文 ARB](../lib/l10n/arb/app_en.arb) 排除 `@` 元数据后各 185 项，键集合一致。首页、移动端选项和部分错误仍含直接书写的中文文本。
 
@@ -71,11 +72,11 @@ flutter --no-version-check build apk --debug --no-pub
 | [presentation](../test/presentation/) | 30 | [双端发布](../test/presentation/dialogs/publish_dialog/shared_publish_test.dart)、[发布保存](../test/presentation/dialogs/publish_dialog/publish_dialog_save_test.dart)、[解密交互](../test/presentation/dialogs/decrypt_dialog/decrypt_dialog_test.dart)、[阅读状态](../test/presentation/screens/reader/reader_screen_test.dart)、首页、编辑与提供器 |
 | [入口测试](../test/widget_test.dart) | 1 | 应用 Widget 行为 |
 
-只计算 `test/` 下的 `*_test.dart`，不含 `tool/` 下按需运行的内存测量，另有 `test/presentation/providers/mocks.dart`。部分阅读页测试覆写了旧格式探测函数。原生测试包含平台可用性判断。仓库声明 `integration_test` 依赖，当前未见独立的 `integration_test/` 套件或受 Git 跟踪的 GitHub Actions 工作流。
+只计算 `test/` 下的 `*_test.dart`，不含 `tool/` 下按需运行的内存测量，另有 `test/presentation/providers/mocks.dart`。部分阅读页测试覆写了旧格式探测函数。原生测试包含平台可用性判断。仓库已移除未使用的 `integration_test` 依赖，当前未见独立的 `integration_test/` 套件或受 Git 跟踪的 GitHub Actions 工作流。
 
 ## 开发和发布命令速查
 
-本次在临时副本中重新生成本地化与提供器文件，未执行发布构建。生成工具提示当前 SDK 语言版本 3.11.0 高于依赖 analyzer 的 3.9.0，构建生成步骤成功，锁文件保持不变。改动 ARB 后运行第一条，改动 Riverpod 注解后运行第二条。生成后检查 Git 差异再跑测试。
+本次在临时副本中重新生成本地化与提供器文件。生成工具提示当前 SDK 语言版本 3.11.0 高于依赖 analyzer 的 3.9.0，构建生成步骤成功，锁文件保持不变。改动 ARB 后运行第一条，改动 Riverpod 注解后运行第二条。生成后检查 Git 差异再跑测试。
 
 ```powershell
 flutter gen-l10n
@@ -89,6 +90,9 @@ flutter test --no-pub test/presentation
 ```powershell
 flutter build windows --release
 flutter build apk --split-per-abi --release
+& 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' tool\windows_installer.iss
 ```
 
-[build_package.dart](../tool/build_package.dart) 是额外的 Windows 主机打包工具。`--platform windows` 或 `--platform android` 限制目标，默认处理两端，`--skip-build` 会使用已有产物。正常模式先执行 `flutter clean`。它读取三段版本号，忽略 `+7`，将 Windows Release 目录压缩为 `StrawHut_1.3.0_x64.zip`，将分 ABI 的 APK 移至桌面并改名。**脚本会替换同名桌面产物并清理同名临时目录**，打包前应确认目标目录与旧包留存需求。
+[Windows 安装脚本](../tool/windows_installer.iss)读取编译后的 `strawhut.exe` 版本，在 `build/release/1.4.0/` 生成当前用户安装包。安装程序和 ZIP 都需包含整个 Release 目录。Git 标签和文件名用三段版本，构建号由 [pubspec.yaml](../pubspec.yaml) 的加号后缀指定。Android 分架构 APK 的 `versionName` 相同，`versionCode` 按架构加偏移。
+
+[build_package.dart](../tool/build_package.dart) 是额外的 Windows 主机打包工具。`--platform windows` 或 `--platform android` 限制目标，默认处理两端，`--skip-build` 会使用已有产物。正常模式先执行 `flutter clean`。它读取三段版本号，忽略构建号 `+8`，将 Windows Release 目录压缩为 `StrawHut_1.4.0_x64.zip`，将分 ABI 的 APK 移至桌面并改名。**脚本会替换同名桌面产物并清理同名临时目录**，打包前应确认目标目录与旧包留存需求。

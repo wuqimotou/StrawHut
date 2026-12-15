@@ -34,13 +34,13 @@ StrawHut 是一款面向 Windows 和 Android 的本地 Flutter 应用。作者�
 | 工作区完整测试 | **1,298 项通过** | 70 个测试文件，覆盖本轮两个 P0 和两个 P1 |
 | 格式兼容与迁移 | 通过 | 合成 v2.0、v2.1 多分块样本与 v1.1 两种密钥模式，含错误和回读失败路径 |
 | 分享导航 | 通过 | 模拟插件与平台通道，另测真实本地路径和文件 URI |
-| Android 调试 APK | 构建通过 | 未进行 Android 真机操作、Windows 发布构建或网络观测 |
+| v1.4.0 发布构建 | Windows x64 安装包和 ZIP、Android 三种架构 APK | 已核对 ZIP 内容、APK 架构和签名，未做真机安装与覆盖升级验证 |
 | 路径发布内存 | [Windows 对照测量](05-findings.md#大文件的内存开销) | 200 MiB 合成文件的峰值驻留内存增量从 827.4 MiB 降到 53.1 MiB |
 
 以上运行结果来自独立临时副本。分享事件由测试模拟，旧卡样本按历史规则生成。设备复核步骤见[回归方法](06-reproduction.md)。
 
 ## 现有资料如何使用
 
-- [README](../README.md) 适合了解产品定位。本轮已统一中英文说明、应用教程和开发 Wiki。[pubspec.yaml](../pubspec.yaml) 声明的应用版本是 `1.3.0+7`。文件协议另有版本。
+- [README](../README.md) 适合了解产品定位。本轮已简化中英文说明并更新开发 Wiki。[pubspec.yaml](../pubspec.yaml) 声明的应用版本是 `1.4.0+8`。文件协议另有版本。
 - [CODE_WIKI](../CODE_WIKI.md) 可用于按类查找历史设计。[清理报告](../CODE_CLEANUP_REPORT.md) 记录过往验证，[优化计划](../OPTIMIZATION_PLAN.md) 保留历史进展并链接当前优先级。本目录按当前调用链逐项核对，详见[说明差异表](05-findings.md#说明差异表)。
 - 本次范围包括已跟踪的 Dart、Android 与 Windows 工程、工具、配置和测试。未对第三方包做逐行审查，也未对加密实现作独立认证。

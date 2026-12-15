@@ -31,7 +31,7 @@ import 'dart:io';
   return (platform: platform, skipBuild: skipBuild);
 }
 
-/// 从 pubspec.yaml 读取版本号 (1.3.0+7 → 1.3.0)
+/// 从 pubspec.yaml 读取版本号 (1.4.0+8 → 1.4.0)
 String _readVersion() {
   final pubspec = File('pubspec.yaml');
   final content = pubspec.readAsStringSync();
